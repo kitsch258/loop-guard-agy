@@ -1,7 +1,8 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "loop-guard-agy",
   "displayName": "Loop Guard AGY",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Lifecycle hook plugin for Google Antigravity that detects and stops repetitive model or tool loops across Desktop, CLI, and remote-control.",
   "logo": "assets/logo.svg",
   "author": {
@@ -9,10 +10,14 @@
     "url": "https://github.com/kitsch258"
   },
   "homepage": "https://github.com/kitsch258/loop-guard-agy",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/kitsch258/loop-guard-agy.git"
-  },
+  "repository": "https://github.com/kitsch258/loop-guard-agy",
+  "license": "MIT",
+  "keywords": [
+    "loop-guard",
+    "circuit-breaker",
+    "hooks",
+    "safety"
+  ],
   "suggestedPrompts": [
     "Run Loop Guard self-test",
     "Show current Loop Guard configuration and status",
