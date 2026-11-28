@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Loop Guard AGY (v1.3.0) — Conversation loop guard plugin for Google Antigravity.
+"""Loop Guard AGY (v1.3.1) — Conversation loop guard plugin for Google Antigravity.
 
 Standard-library Python >= 3.8 lifecycle hook (`PreToolUse`, `PostToolUse`,
 `PreInvocation`, `PostInvocation`) compatible with Windows, macOS, and Linux
 across Antigravity Desktop, Web Remote-Control, IDE, and CLI (`agy`).
 
-Key v1.3.0 design properties:
+Key v1.3.1 design properties:
   1. Single-spawn `--hook-event` binding with static JSON fallbacks, 16 MiB
      stdin buffer, isolated path-derived fallback IDs when `conversationId` is
      absent, and unified state storage under `~/.gemini/antigravity/plugin_data/loop-guard-agy`
@@ -128,62 +128,12 @@ MUTATING_TOOLS: Set[str] = {
     "delete_file",
 }
 
-SIMPLE_READONLY_VERBS: Set[str] = {
-    "nvidia-smi",
-    "ls",
-    "dir",
-    "get-childitem",
-    "cat",
-    "type",
-    "head",
-    "tail",
-    "get-content",
-    "grep",
-    "rg",
-    "select-string",
-    "which",
-    "where",
-    "where.exe",
-    "get-command",
-    "pwd",
-    "get-location",
-    "echo",
-    "write-output",
-    "ps",
-    "get-process",
-    "top",
-    "htop",
-    "df",
-    "du",
-    "free",
-    "uptime",
-    "whoami",
-    "id",
-    "env",
-    "printenv",
-    "uname",
-    "hostname",
-    "date",
-    "get-date",
-    "netstat",
-    "ss",
-    "lsof",
-    "wc",
-    "measure-object",
-    "select-object",
-    "format-table",
-    "format-list",
-    "sort",
-    "uniq",
-    "jq",
-    "find",
-}
-
 FENCE_OPEN_RE: Pattern[str] = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 WAKEUP_ID_RE: Pattern[str] = re.compile(r"\[Message\]\s*timestamp=(\S+)\s+sender=(\S+)")
 RUNNER_HEADER_RE: Pattern[str] = re.compile(r"^(?:Created|Completed)\s+At:\s+[^\r\n]*(?:\r?\n|$)", re.MULTILINE)
 RUNNER_TS_EXTRACT_RE: Pattern[str] = re.compile(r"^(?:Completed|Created)\s+At:\s+(\S+)", re.MULTILINE)
 RUNNER_EXIT_ERROR_RE: Pattern[str] = re.compile(r"^Command exited with code [1-9]\d*\b", re.MULTILINE)
+RUNNER_STEP_ERROR_RE: Pattern[str] = re.compile(r"\AEncountered error in (?:step|tool) execution:", re.IGNORECASE)
 ISO_TS_RE: Pattern[str] = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):?(\d{2}))?$"
 )
@@ -310,21 +260,37 @@ def sanitize_config_dict(raw: Dict[str, Any], strict: bool = False) -> Dict[str,
     return clean
 
 
-def load_disk_config() -> Dict[str, Any]:
+def load_disk_config_status() -> Tuple[Dict[str, Any], str]:
     cfg_path = get_config_path()
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return sanitize_config_dict(data, strict=False)
-        except Exception:
-            pass
-    return dict(DEFAULT_CONFIG)
+    if not os.path.exists(cfg_path):
+        return dict(DEFAULT_CONFIG), ""
+    try:
+        with open(cfg_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        err_cfg = dict(DEFAULT_CONFIG)
+        err_cfg["dry_run"] = True
+        err_cfg["_config_error"] = err_msg
+        return err_cfg, err_msg
+    if not isinstance(data, dict):
+        err_msg = "Top-level JSON must be an object"
+        err_cfg = dict(DEFAULT_CONFIG)
+        err_cfg["dry_run"] = True
+        err_cfg["_config_error"] = err_msg
+        return err_cfg, err_msg
+    return sanitize_config_dict(data, strict=False), ""
+
+
+def load_disk_config() -> Dict[str, Any]:
+    return load_disk_config_status()[0]
 
 
 def load_runtime_config() -> Dict[str, Any]:
-    cfg = load_disk_config()
+    cfg, err_msg = load_disk_config_status()
+    if err_msg:
+        cfg["dry_run"] = True
+        cfg["_config_error"] = err_msg
     env_bark = os.environ.get("AGY_LOOP_GUARD_BARK_URL", "").strip()
     if env_bark:
         cfg["bark_url"] = env_bark
@@ -396,6 +362,7 @@ def open_db() -> sqlite3.Connection:
             ingested_offset INTEGER NOT NULL DEFAULT 0,
             ingested_step_idx INTEGER NOT NULL DEFAULT -1,
             first_line_sig TEXT NOT NULL DEFAULT '',
+            boundary_window_sig TEXT NOT NULL DEFAULT '',
             canonical_transcript_path TEXT NOT NULL DEFAULT '',
             last_initial_num_steps INTEGER NOT NULL DEFAULT -1,
             tripped_initial_num_steps INTEGER NOT NULL DEFAULT -1,
@@ -430,6 +397,8 @@ def open_db() -> sqlite3.Connection:
     existing_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(sessions);").fetchall()}
     if "canonical_transcript_path" not in existing_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN canonical_transcript_path TEXT NOT NULL DEFAULT '';")
+    if "boundary_window_sig" not in existing_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN boundary_window_sig TEXT NOT NULL DEFAULT '';")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS read_events (
@@ -444,12 +413,16 @@ def open_db() -> sqlite3.Connection:
             version_key TEXT NOT NULL,
             label TEXT NOT NULL,
             outcome TEXT NOT NULL,
+            auth_done INTEGER NOT NULL DEFAULT 0,
             attempt_num INTEGER NOT NULL,
             created_at REAL NOT NULL,
             PRIMARY KEY (conversation_id, epoch, call_key)
         );
         """
     )
+    existing_read_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(read_events);").fetchall()}
+    if "auth_done" not in existing_read_cols:
+        conn.execute("ALTER TABLE read_events ADD COLUMN auth_done INTEGER NOT NULL DEFAULT 0;")
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_read_slice_v13
@@ -722,28 +695,37 @@ def compute_slice_version_live(
             elif has_line_range:
                 eff_start = max(1, start_line) if start_line >= 0 else 1
                 eff_end = end_line if end_line >= eff_start else (eff_start + 1000 if end_line < 0 else eff_start)
-                line_no = 0
+                curr_line = 1
                 scanned_bytes = 0
+                max_scan_bytes = 16 * 1024 * 1024
                 hashed_bytes = 0
+                reached_target = False
                 slice_buf = bytearray()
-                while scanned_bytes < 16 * 1024 * 1024:
+                while True:
+                    if scanned_bytes >= max_scan_bytes:
+                        if (
+                            not reached_target
+                            or (end_line >= 0 and curr_line <= eff_end)
+                            or (end_line < 0 and curr_line <= eff_end)
+                        ):
+                            return None
+                        break
                     raw_line = f.readline(262144)
                     if not raw_line:
                         break
                     scanned_bytes += len(raw_line)
-                    if raw_line.endswith(b"\n") or len(raw_line) < 262144:
-                        line_no += 1
-                    if line_no < eff_start:
-                        continue
-                    if end_line >= 0 and line_no > eff_end:
-                        break
-                    if end_line < 0 and line_no > eff_start + 1000:
-                        break
-                    if hashed_bytes < MAX_FULL_FILE_HASH_BYTES:
-                        slice_buf.extend(raw_line)
-                        hashed_bytes += len(raw_line)
-                    else:
-                        break
+                    ended_nl = raw_line.endswith(b"\n")
+                    if eff_start <= curr_line <= eff_end:
+                        reached_target = True
+                        if hashed_bytes + len(raw_line) <= MAX_FULL_FILE_HASH_BYTES:
+                            slice_buf.extend(raw_line)
+                            hashed_bytes += len(raw_line)
+                        else:
+                            return None
+                    if ended_nl:
+                        curr_line += 1
+                        if curr_line > eff_end:
+                            break
                 if byte_offset > 0 and byte_offset < len(slice_buf):
                     h.update(memoryview(slice_buf)[byte_offset : byte_offset + SLICE_BYTE_WINDOW])
                 else:
@@ -859,90 +841,6 @@ def make_tool_call_key(hook_in: Dict[str, Any], slice_or_tool_sig: str) -> Tuple
     return key, step_idx, tc_id
 
 
-def classify_shell_command(cmd_line: str) -> str:
-    cmd = (cmd_line or "").strip()
-    if not cmd:
-        return "READONLY"
-
-    scrubbed = re.sub(
-        r"2>&1(?=\s|$|[;|&)'])|2>\s*(?:/dev/null|\$null)(?=\s|$|[;|&)'])",
-        "",
-        cmd,
-        flags=re.IGNORECASE,
-    )
-    if os.name == "nt":
-        scrubbed = re.sub(r"2>\s*nul(?=\s|$|[;|&)'])", "", scrubbed, flags=re.IGNORECASE)
-
-    if re.search(r">>|<<|[<>]", scrubbed):
-        return "MUTATING"
-
-    segments = [seg.strip() for seg in re.split(r"\|\||&&|[;|]", scrubbed) if seg.strip()]
-    if not segments:
-        return "READONLY"
-
-    saw_unknown = False
-    for seg in segments:
-        tokens = seg.lstrip("(@ ").split()
-        if not tokens:
-            continue
-        verb = tokens[0].lower()
-
-        if verb in (
-            "rm", "mv", "cp", "mkdir", "rmdir", "touch", "chmod", "chown", "tee",
-            "set-content", "out-file", "add-content", "copy-item", "move-item", "remove-item", "new-item",
-        ):
-            return "MUTATING"
-
-        if verb in ("sed", "perl") and any(t.startswith("-i") for t in tokens[1:]):
-            return "MUTATING"
-
-        if verb == "git":
-            idx = 1
-            while idx < len(tokens):
-                t = tokens[idx]
-                if t in ("--no-pager", "--no-optional-locks", "--bare", "-p", "--paginate"):
-                    idx += 1
-                elif t in ("-C", "-c", "--git-dir", "--work-tree") and idx + 2 <= len(tokens):
-                    idx += 2
-                elif t.startswith("-c") or t.startswith("--git-dir=") or t.startswith("--work-tree="):
-                    idx += 1
-                else:
-                    break
-            if idx >= len(tokens):
-                return "READONLY"
-            sub = tokens[idx].lower()
-            rest = tokens[idx + 1 :]
-            if sub in ("checkout", "switch", "reset", "clean", "apply", "merge", "rebase", "pull", "commit", "stash", "cherry-pick", "tag", "mv", "rm"):
-                return "MUTATING"
-            if any(r.startswith("--output") or r == "-o" for r in rest):
-                return "MUTATING"
-            if sub in ("status", "diff", "log", "show", "rev-parse", "describe", "ls-files"):
-                continue
-            if sub == "branch":
-                mut_branch_flags = {"-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"}
-                if any(r in mut_branch_flags for r in rest):
-                    return "MUTATING"
-                non_flag_args = [r for r in rest if not r.startswith("-")]
-                if len(non_flag_args) == 0 or "--list" in rest or "-l" in rest:
-                    continue
-                return "MUTATING"
-            if sub == "remote":
-                if not rest or rest == ["-v"] or rest == ["--verbose"]:
-                    continue
-                return "UNKNOWN"
-            saw_unknown = True
-            continue
-
-        if verb in SIMPLE_READONLY_VERBS:
-            if verb == "find" and any(t in ("-delete", "-exec", "-execdir", "-fprint", "-fls") for t in tokens[1:]):
-                return "MUTATING"
-            continue
-
-        saw_unknown = True
-
-    return "UNKNOWN" if saw_unknown else "READONLY"
-
-
 def scrub_runner_headers(text: str) -> str:
     """Strip ONLY Antigravity's `Created At:` and `Completed At:` runner lines,
     preserving timestamps, dates, and clock output inside actual tool output.
@@ -952,15 +850,14 @@ def scrub_runner_headers(text: str) -> str:
     return RUNNER_HEADER_RE.sub("", text).strip()
 
 
-def scrub_volatile_timestamps(text: str) -> str:
-    return scrub_runner_headers(text)
-
-
 def is_tool_output_error(text: str) -> bool:
-    """Judge command/tool error ONLY from runner non-zero exit footer, never bare 'Error:'/'Traceback'."""
+    """Judge command/tool error ONLY from runner non-zero exit footer or step/tool execution error prefix."""
     if not text:
         return False
-    return bool(RUNNER_EXIT_ERROR_RE.search(text))
+    if RUNNER_EXIT_ERROR_RE.search(text):
+        return True
+    scrubbed = scrub_runner_headers(text)
+    return bool(scrubbed and RUNNER_STEP_ERROR_RE.search(scrubbed))
 
 
 def parse_iso8601_epoch(raw_ts: str) -> Optional[float]:
@@ -1032,24 +929,33 @@ def read_incremental_transcript(
     transcript_file: str,
     start_offset: int = 0,
     prev_first_sig: str = "",
-) -> Tuple[bool, str, int, int, List[Tuple[int, int, Dict[str, Any]]]]:
+    prev_boundary_sig: str = "",
+) -> Tuple[bool, bool, str, str, int, int, List[Tuple[int, int, Dict[str, Any]]]]:
     """Incrementally read newly appended `\n`-delimited JSONL records starting at `start_offset`
     outside SQLite write locks. Oversized lines (> 8 MiB) are scanned in 256 KiB chunks to `\n`
     and summarized without blinding subsequent normal lines.
 
-    Returns `(rewound, first_line_sig, file_size, new_offset, records_with_offsets)`.
+    Returns `(rewound, branch_replaced, first_line_sig, new_boundary_sig, file_size, new_offset, records)`.
     """
     with open(transcript_file, "rb") as f:
         st = os.fstat(f.fileno())
         file_size = int(st.st_size)
         if file_size == 0:
-            rewound = start_offset > 0 or bool(prev_first_sig)
-            return rewound, "", 0, 0, []
+            rewound = start_offset > 0 or bool(prev_first_sig) or bool(prev_boundary_sig)
+            return rewound, False, "", "", 0, 0, []
+
+        def _boundary_sig_at(pos: int) -> str:
+            if pos <= 0:
+                return ""
+            w = min(256, pos)
+            f.seek(pos - w)
+            return hashlib.sha1(f.read(w)).hexdigest()[:16]
 
         head = f.read(256)
         first_sig = compute_first_line_sig_from_head(head)
 
         rewound = False
+        branch_replaced = False
         if start_offset < 0:
             actual_start = 0
         elif file_size < start_offset:
@@ -1057,12 +963,27 @@ def read_incremental_transcript(
             actual_start = 0
         elif prev_first_sig and first_sig and first_sig != prev_first_sig:
             rewound = True
+            branch_replaced = file_size >= start_offset
             actual_start = 0
         else:
             actual_start = start_offset
+            if start_offset > 0 and file_size >= start_offset and prev_boundary_sig:
+                curr_b_sig = _boundary_sig_at(start_offset)
+                if curr_b_sig != prev_boundary_sig:
+                    rewound = True
+                    branch_replaced = True
+                    actual_start = 0
 
         if actual_start >= file_size:
-            return rewound, (first_sig or prev_first_sig), file_size, actual_start, []
+            return (
+                rewound,
+                branch_replaced,
+                (first_sig or prev_first_sig),
+                _boundary_sig_at(actual_start),
+                file_size,
+                actual_start,
+                [],
+            )
 
         f.seek(actual_start)
         records: List[Tuple[int, int, Dict[str, Any]]] = []
@@ -1071,6 +992,7 @@ def read_incremental_transcript(
         cursor = actual_start
         oversized = False
         oversized_head = b""
+        oversized_tail = b""
         oversized_hasher = hashlib.sha1()
 
         while True:
@@ -1090,12 +1012,18 @@ def read_incremental_transcript(
                             oversized = True
                             combined_head = (bytes(buf[:512]) + rem[:512])[:512]
                             oversized_head = combined_head
+                            if len(rem) >= 512:
+                                oversized_tail = rem[-512:]
+                            else:
+                                need = 512 - len(rem)
+                                oversized_tail = (bytes(buf[-need:]) if need > 0 else b"") + rem
                             oversized_hasher = hashlib.sha1()
                             oversized_hasher.update(buf)
                             oversized_hasher.update(rem)
                             buf.clear()
                     else:
                         oversized_hasher.update(rem)
+                        oversized_tail = (oversized_tail + rem)[-512:]
                     cursor += len(rem)
                     break
                 else:
@@ -1115,20 +1043,33 @@ def read_incremental_transcript(
                                     pass
                         else:
                             combined_head = (bytes(buf[:512]) + seg[:512])[:512]
+                            if len(seg) >= 512:
+                                final_tail = seg[-512:]
+                            else:
+                                need = 512 - len(seg)
+                                final_tail = (bytes(buf[-need:]) if need > 0 else b"") + seg
                             h = hashlib.sha1()
                             h.update(buf)
                             h.update(seg)
                             buf.clear()
-                            syn = _synthesize_oversized_step(combined_head, h.hexdigest()[:16])
+                            syn = _synthesize_oversized_step(
+                                combined_head + b"\n" + final_tail,
+                                h.hexdigest()[:16],
+                            )
                             if syn is not None:
                                 records.append((line_start, line_end, syn))
                     else:
                         oversized_hasher.update(seg)
-                        syn = _synthesize_oversized_step(oversized_head, oversized_hasher.hexdigest()[:16])
+                        final_tail = (oversized_tail + seg)[-512:]
+                        syn = _synthesize_oversized_step(
+                            oversized_head + b"\n" + final_tail,
+                            oversized_hasher.hexdigest()[:16],
+                        )
                         if syn is not None:
                             records.append((line_start, line_end, syn))
                         oversized = False
                         oversized_head = b""
+                        oversized_tail = b""
                     cursor = line_end
                     line_start = line_end
                     pos = nl + 1
@@ -1137,9 +1078,7 @@ def read_incremental_transcript(
         new_offset = line_start
         if not oversized and buf:
             stripped = bytes(buf).strip(b" \t\r")
-            if not stripped:
-                new_offset = cursor
-            else:
+            if stripped:
                 try:
                     obj = json.loads(stripped.decode("utf-8", errors="replace"))
                     if isinstance(obj, dict):
@@ -1149,7 +1088,16 @@ def read_incremental_transcript(
                     # Leave `new_offset = line_start` so half-flushed line is re-read once completed
                     pass
 
-        return rewound, (first_sig or prev_first_sig), file_size, new_offset, records
+        new_boundary_sig = _boundary_sig_at(new_offset)
+        return (
+            rewound,
+            branch_replaced,
+            (first_sig or prev_first_sig),
+            new_boundary_sig,
+            file_size,
+            new_offset,
+            records,
+        )
 
 
 def read_tail_steps(
@@ -1169,7 +1117,7 @@ def read_tail_steps(
             probe = f.read(65536)
             nl = probe.find(b"\n")
             start = (seek_to + nl + 1) if nl != -1 else seek_to
-    _, _, _, _, recs = read_incremental_transcript(transcript_file, start_offset=start)
+    _, _, _, _, _, _, recs = read_incremental_transcript(transcript_file, start_offset=start)
     return [r[2] for r in recs], False
 
 
@@ -1316,6 +1264,7 @@ def new_detector_state(seen_wakeups: Optional[List[str]] = None) -> Dict[str, An
         "last_output_by_sig": {},
         "last_written_ver_by_path": {},
         "last_disk_digest_by_path": {},
+        "seen_read_slices": [],
         "posttool_outcomes": {},
         "unconsumed_posttool_events": [],
         "seen_wakeup_ids": list(seen_wakeups[-256:]) if seen_wakeups else [],
@@ -1353,19 +1302,22 @@ def clear_text_windows_on_progress(det: Dict[str, Any]) -> None:
     det["recent_toolfree_texts"] = []
 
 
+def record_verified_progress(det: Dict[str, Any]) -> None:
+    det["stagnant_tool_seq"] = []
+    clear_text_windows_on_progress(det)
+
+
 def _record_tool_execution_in_detector(
     det: Dict[str, Any],
     cat: str,
     tname: str,
     sig: str,
-    raw_tc: Dict[str, Any],
+    mutating_norm_key: str,
     has_result: bool,
     errored: bool,
-    out_sig: str,
+    out_sig: Optional[str],
     call_ts: Optional[float],
     disk_changed_override: Optional[bool],
-    cwd: str,
-    ws_paths: List[str],
     confirmed_written_paths: Optional[List[Tuple[str, int]]] = None,
     step_idx: int = -1,
 ) -> Tuple[bool, List[str]]:
@@ -1379,9 +1331,7 @@ def _record_tool_execution_in_detector(
         return False, []
 
     if cat == "MUTATING":
-        args_d = unwrap_args_dict(raw_tc.get("args"))
-        rp = unwrap_str_arg(args_d, "Path", "AbsolutePath", "FilePath", "TargetFile", "File")
-        _, nkey = resolve_target_path(rp, cwd, ws_paths) if rp else ("", "_")
+        nkey = mutating_norm_key
         path_key = nkey or "_"
         last_written = det["last_written_ver_by_path"]
 
@@ -1398,41 +1348,62 @@ def _record_tool_execution_in_detector(
 
             if is_changed:
                 made_progress = True
-                if nkey and confirmed_written_paths is not None:
-                    confirmed_written_paths.append((nkey, step_idx))
+                if nkey and nkey != "_":
+                    det["seen_read_slices"] = [s for s in det.get("seen_read_slices", []) if f"|{nkey}|" not in s]
+                    if confirmed_written_paths is not None:
+                        confirmed_written_paths.append((nkey, step_idx))
+                record_verified_progress(det)
             else:
                 stagnant_sigs.append(sig)
 
     elif cat in ("COMMAND", "OTHER"):
         last_out = det["last_output_by_sig"]
-        prev_out = last_out.get(sig)
-        last_out[sig] = out_sig
-        if prev_out is not None and out_sig != prev_out and not errored:
-            made_progress = True
-        else:
+        if errored:
+            if out_sig is not None:
+                last_out[sig] = out_sig
             stagnant_sigs.append(sig)
+        elif out_sig is None:
+            # Output is unobservable; neither claim progress nor assert unchanged stagnation
+            pass
+        else:
+            prev_out = last_out.get(sig)
+            last_out[sig] = out_sig
+            if prev_out is not None and out_sig != prev_out:
+                made_progress = True
+            else:
+                stagnant_sigs.append(sig)
 
     elif cat == "POLLING":
         last_out = det["last_output_by_sig"]
         last_ts = det["last_poll_ts_by_sig"]
         poll_counts = det["stagnant_poll_counts"]
 
-        prev_out = last_out.get(sig)
-        prev_ts = last_ts.get(sig)
-        last_out[sig] = out_sig
-        if call_ts is not None:
-            last_ts[sig] = call_ts
-
-        output_changed = (prev_out is not None) and (out_sig != prev_out) and (not errored)
-        gap_ok = (call_ts is not None) and (prev_ts is not None) and ((call_ts - prev_ts) >= 15.0)
-
-        if output_changed:
-            poll_counts[sig] = 0
-            made_progress = True
-        elif gap_ok:
-            poll_counts[sig] = 1
+        if not errored and out_sig is None:
+            if call_ts is not None:
+                last_ts[sig] = call_ts
         else:
-            poll_counts[sig] = int(poll_counts.get(sig, 0)) + 1
+            prev_out = last_out.get(sig)
+            prev_ts = last_ts.get(sig)
+            if out_sig is not None:
+                last_out[sig] = out_sig
+            if call_ts is not None:
+                last_ts[sig] = call_ts
+
+            output_changed = (
+                (not errored)
+                and (out_sig is not None)
+                and (prev_out is not None)
+                and (out_sig != prev_out)
+            )
+            gap_ok = (call_ts is not None) and (prev_ts is not None) and ((call_ts - prev_ts) >= 15.0)
+
+            if output_changed:
+                poll_counts[sig] = 0
+                made_progress = True
+            elif gap_ok:
+                poll_counts[sig] = 1
+            else:
+                poll_counts[sig] = int(poll_counts.get(sig, 0)) + 1
 
     return made_progress, stagnant_sigs
 
@@ -1456,7 +1427,16 @@ def _commit_planner_record(
 
     long_tok_thresh = int(cfg.get("long_output_tokens_threshold", 7000))
     max_empty = int(cfg.get("max_empty_continuations", 5))
+    max_similar = int(cfg.get("max_similar_replies", 3))
     sim_thresh = float(cfg.get("similarity_threshold", 0.78))
+    sim_win_cap = max(16, max_similar + 4)
+    pp_win_cap = max(16, 2 * max_similar + 4)
+    stag_cap = max(
+        96,
+        int(cfg.get("max_identical_command_calls", 15)) + 8,
+        int(cfg.get("max_identical_tool_calls", 5)) + 8,
+        3 * int(cfg.get("max_tool_cycle_repeats", 4)) + 8,
+    )
 
     pt_map: Dict[str, Any] = det.get("posttool_outcomes") or {}
     unconsumed: List[Dict[str, Any]] = det.get("unconsumed_posttool_events") or []
@@ -1466,8 +1446,7 @@ def _commit_planner_record(
     turn_stagnant_sigs: List[str] = []
 
     if had_wakeup:
-        det["stagnant_tool_seq"] = []
-        clear_text_windows_on_progress(det)
+        record_verified_progress(det)
 
     exact_positional_match = (len(raw_tcs) > 0) and (len(generics) == len(raw_tcs))
 
@@ -1494,9 +1473,9 @@ def _commit_planner_record(
                     matched_pt_keys.append(sk)
                     break
 
-        if pt_entry is not None and unconsumed:
+        if pt_entry is not None:
             pt_uid = pt_entry.get("uid")
-            if pt_uid:
+            if pt_uid and unconsumed:
                 det["unconsumed_posttool_events"] = [e for e in unconsumed if e.get("uid") != pt_uid]
                 unconsumed = det["unconsumed_posttool_events"]
             for mk in matched_pt_keys:
@@ -1506,12 +1485,27 @@ def _commit_planner_record(
         has_res = (gen_item is not None) or (pt_entry is not None)
 
         if cat == "READONLY_FILE":
+            read_errored = (
+                bool(pt_entry["errored"])
+                if pt_entry is not None
+                else (bool(gen_item["errored"]) if gen_item is not None else False)
+            )
+            if has_res and not read_errored:
+                r_skey = build_readonly_slice_identity(tname, raw_tc.get("args"), cwd, ws)[0]
+                seen_rs = det.setdefault("seen_read_slices", [])
+                if r_skey not in seen_rs:
+                    seen_rs.append(r_skey)
+                    if len(seen_rs) > 512:
+                        del seen_rs[:-512]
+                    tool_made_progress = True
+                elif pt_entry is not None and pt_entry.get("disk_changed") is True:
+                    tool_made_progress = True
             if len(raw_tcs) == 1 and len(generics) == 1 and unambiguous_reads is not None:
                 unambiguous_reads.append(
                     {
                         "step_idx": sidx,
                         "tc": raw_tc,
-                        "errored": bool(pt_entry["errored"]) if pt_entry is not None else bool(generics[0]["errored"]),
+                        "errored": read_errored,
                     }
                 )
             continue
@@ -1520,12 +1514,13 @@ def _commit_planner_record(
             continue
 
         errored = bool(pt_entry["errored"]) if pt_entry is not None else bool(gen_item["errored"])  # type: ignore[index]
-        if gen_item is not None and (gen_item.get("has_text") or not pt_entry or not pt_entry.get("has_out")):
-            out_sig = str(gen_item.get("sig") or "")
+        if gen_item is not None:
+            out_sig: Optional[str] = str(gen_item.get("sig") or "empty")
         elif pt_entry is not None:
-            out_sig = str(pt_entry.get("out_sig") or "")
+            raw_pt_sig = pt_entry.get("out_sig")
+            out_sig = str(raw_pt_sig) if isinstance(raw_pt_sig, str) and raw_pt_sig else None
         else:
-            out_sig = ""
+            out_sig = None
 
         call_ts = (
             gen_item.get("ts")
@@ -1534,19 +1529,27 @@ def _commit_planner_record(
         )
         disk_changed_override = pt_entry.get("disk_changed") if pt_entry is not None else None
 
+        if cat == "MUTATING":
+            if pt_entry is not None and pt_entry.get("norm_key"):
+                mut_nkey = str(pt_entry["norm_key"])
+            else:
+                args_d = unwrap_args_dict(raw_tc.get("args"))
+                rp = unwrap_str_arg(args_d, "Path", "AbsolutePath", "FilePath", "TargetFile", "File")
+                mut_nkey = resolve_target_path(rp, cwd, ws)[1] if rp else ""
+        else:
+            mut_nkey = ""
+
         prog, stag = _record_tool_execution_in_detector(
             det=det,
             cat=cat,
             tname=tname,
             sig=sig,
-            raw_tc=raw_tc,
+            mutating_norm_key=mut_nkey,
             has_result=True,
             errored=errored,
             out_sig=out_sig,
             call_ts=call_ts,
             disk_changed_override=disk_changed_override,
-            cwd=cwd,
-            ws_paths=ws,
             confirmed_written_paths=(confirmed_written_paths if pt_entry is None else None),
             step_idx=sidx,
         )
@@ -1555,10 +1558,9 @@ def _commit_planner_record(
         turn_stagnant_sigs.extend(stag)
 
     if tool_made_progress:
-        det["stagnant_tool_seq"] = []
-        clear_text_windows_on_progress(det)
+        record_verified_progress(det)
     elif turn_stagnant_sigs:
-        det["stagnant_tool_seq"] = (det["stagnant_tool_seq"] + turn_stagnant_sigs)[-64:]
+        det["stagnant_tool_seq"] = (det["stagnant_tool_seq"] + turn_stagnant_sigs)[-stag_cap:]
 
     # Update fence state, empty_continuation summary, and verbatim_repeat windows
     if substantive_count > 0:
@@ -1588,22 +1590,22 @@ def _commit_planner_record(
                 if trw and text_similarity(trw[-1][0], norm_txt) < pair_thresh:
                     trw.clear()
                 trw.append([norm_txt, bool(continuing_split)])
-                if len(trw) > 12:
-                    del trw[:-12]
+                if len(trw) > sim_win_cap:
+                    del trw[:-sim_win_cap]
                 det["short_exact_window"] = []
             else:
                 sew = det["short_exact_window"]
                 if sew and sew[-1] != norm_txt:
                     sew.clear()
                 sew.append(norm_txt)
-                if len(sew) > 12:
-                    del sew[:-12]
+                if len(sew) > sim_win_cap:
+                    del sew[:-sim_win_cap]
                 det["text_repeat_window"] = []
 
             rtf = det["recent_toolfree_texts"]
             rtf.append([norm_txt, bool(continuing_split)])
-            if len(rtf) > 12:
-                del rtf[:-12]
+            if len(rtf) > pp_win_cap:
+                del rtf[:-pp_win_cap]
 
         # 2. Non-washing empty_continuation summary
         tsum = det["trailing_empty_summary"]
@@ -1652,7 +1654,7 @@ def summarize_generic_step(st: Dict[str, Any]) -> Dict[str, Any]:
     raw_content = str(st.get("content") or "")
     scrubbed = scrub_runner_headers(raw_content)
     return {
-        "sig": short_sig(scrubbed) if scrubbed else "",
+        "sig": f"h:{short_sig(scrubbed)}" if scrubbed else "empty",
         "has_text": bool(scrubbed),
         "errored": is_tool_output_error(raw_content),
         "ts": extract_step_or_runner_ts(st, raw_content),
@@ -1760,30 +1762,6 @@ def evaluate_detector_state(
         eval_det["pending_planner"] = None
         _commit_planner_record(eval_det, pp, cfg, cwd=cwd, ws_paths=ws_paths)
 
-    if include_unconsumed_posttool and eval_det.get("unconsumed_posttool_events"):
-        events = list(eval_det["unconsumed_posttool_events"])
-        eval_det["unconsumed_posttool_events"] = []
-        for ev in events:
-            prog, stag = _record_tool_execution_in_detector(
-                det=eval_det,
-                cat=str(ev.get("cat") or "OTHER"),
-                tname=str(ev.get("tname") or "tool"),
-                sig=str(ev.get("sig") or ""),
-                raw_tc=ev.get("raw_tc") or {},
-                has_result=True,
-                errored=bool(ev.get("errored", False)),
-                out_sig=str(ev.get("out_sig") or ""),
-                call_ts=ev.get("ts"),
-                disk_changed_override=ev.get("disk_changed"),
-                cwd=cwd,
-                ws_paths=ws_paths or [],
-            )
-            if prog:
-                eval_det["stagnant_tool_seq"] = []
-                clear_text_windows_on_progress(eval_det)
-            elif stag:
-                eval_det["stagnant_tool_seq"] = (eval_det["stagnant_tool_seq"] + stag)[-64:]
-
     max_empty = int(cfg.get("max_empty_continuations", 5))
     max_long_split = int(cfg.get("max_long_split_continuations", 8))
     max_similar = int(cfg.get("max_similar_replies", 3))
@@ -1792,6 +1770,30 @@ def evaluate_detector_state(
     max_poll_stag = int(cfg.get("max_stagnant_poll_calls", 30))
     max_ident_tools = int(cfg.get("max_identical_tool_calls", 5))
     max_cycle_reps = int(cfg.get("max_tool_cycle_repeats", 4))
+    stag_cap = max(96, max_cmd_ident + 8, max_ident_tools + 8, 3 * max_cycle_reps + 8)
+
+    if include_unconsumed_posttool and eval_det.get("unconsumed_posttool_events"):
+        events = list(eval_det["unconsumed_posttool_events"])
+        eval_det["unconsumed_posttool_events"] = []
+        for ev in events:
+            raw_ev_sig = ev.get("out_sig")
+            ev_out_sig: Optional[str] = str(raw_ev_sig) if isinstance(raw_ev_sig, str) and raw_ev_sig else None
+            prog, stag = _record_tool_execution_in_detector(
+                det=eval_det,
+                cat=str(ev.get("cat") or "OTHER"),
+                tname=str(ev.get("tname") or "tool"),
+                sig=str(ev.get("sig") or ""),
+                mutating_norm_key=str(ev.get("norm_key") or ""),
+                has_result=True,
+                errored=bool(ev.get("errored", False)),
+                out_sig=ev_out_sig,
+                call_ts=ev.get("ts"),
+                disk_changed_override=ev.get("disk_changed"),
+            )
+            if prog:
+                record_verified_progress(eval_det)
+            elif stag:
+                eval_det["stagnant_tool_seq"] = (eval_det["stagnant_tool_seq"] + stag)[-stag_cap:]
 
     # 1a. Consecutive near-identical substantive-tool-free replies
     trw = eval_det.get("text_repeat_window") or []
@@ -1825,12 +1827,14 @@ def evaluate_detector_state(
         win_pp = rtf[-pp_needed:]
         evens = [str(win_pp[2 * k][0]) for k in range(pp_cycles)]
         odds = [str(win_pp[2 * k + 1][0]) for k in range(pp_cycles)]
+        sustained_split = all(bool(item[1]) for item in win_pp[2:])
+        eff_pp_thresh = max(sim_thresh, 0.96) if sustained_split else sim_thresh
 
         def _pair_sim_ok(a_txt: str, b_txt: str) -> bool:
             min_l = 10 if (has_cjk(a_txt) or has_cjk(b_txt)) else 24
             if len(a_txt) < min_l or len(b_txt) < min_l:
                 return a_txt == b_txt and bool(a_txt)
-            return text_similarity(a_txt, b_txt) >= sim_thresh
+            return text_similarity(a_txt, b_txt) >= eff_pp_thresh
 
         even_ok = all(_pair_sim_ok(evens[k], evens[k + 1]) for k in range(pp_cycles - 1))
         odd_ok = all(_pair_sim_ok(odds[k], odds[k + 1]) for k in range(pp_cycles - 1))
@@ -1927,7 +1931,7 @@ def inspect_transcript_for_loops(
     cursor_step_idx: int = -1,
     progress_anchor_step_idx: int = -1,
 ) -> Dict[str, Any]:
-    """Pure batch evaluator over `steps` using the exact v1.3.0 incremental detector engine."""
+    """Pure batch evaluator over `steps` using the exact v1.3.1 incremental detector engine."""
     anchor_step_idx = max(cursor_step_idx, progress_anchor_step_idx)
     latest_step_idx = -1
     user_cjk = False
@@ -1992,10 +1996,9 @@ def query_read_window_counts(
     denied_cnt = 0
 
     for r in rows:
-        r_step = int(r["step_idx"])
-        if curr_step_idx >= 0 and r_step >= 0:
-            if (curr_step_idx - r_step) > window_steps:
-                continue
+        r_step = max(0, int(r["step_idx"]))
+        if curr_step_idx >= 0 and (curr_step_idx - r_step) > window_steps:
+            continue
         out = str(r["outcome"])
         if out == "completed":
             completed_cnt += 1
@@ -2016,15 +2019,87 @@ def match_and_update_read_event(
     tc_id: str,
     step_idx: int,
     errored: bool,
-) -> None:
-    """Update a matching `'inflight'` read row to `'completed'` or `'errored'` using the
+    from_posttool: bool = True,
+    sess: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Update a matching read row to `'completed'` or `'errored'` using the
     fallback cascade: `tool_call_id` -> `(step_idx, slice_key)` -> latest `(slice_key)`.
+    Returns `True` if a newly completed slice/version triggered verified progress.
     """
     target_row = None
+
+    if not from_posttool:
+        if tc_id:
+            target_row = conn.execute(
+                """
+                SELECT call_key, version_key, outcome, auth_done FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND tool_call_id = ?
+                ORDER BY seq_num DESC LIMIT 1;
+                """,
+                (conv_id, epoch, tc_id),
+            ).fetchone()
+            if target_row is not None and str(target_row["outcome"]) != "inflight":
+                return False
+
+        if target_row is None and step_idx >= 0:
+            target_row = conn.execute(
+                """
+                SELECT call_key, version_key, outcome, auth_done FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND step_idx = ? AND slice_key = ? AND outcome = 'inflight'
+                ORDER BY seq_num DESC LIMIT 1;
+                """,
+                (conv_id, epoch, step_idx, slice_key),
+            ).fetchone()
+
+        if target_row is None:
+            target_row = conn.execute(
+                """
+                SELECT call_key, version_key, outcome, auth_done FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND outcome = 'inflight'
+                ORDER BY seq_num DESC LIMIT 1;
+                """,
+                (conv_id, epoch, slice_key),
+            ).fetchone()
+
+        if target_row is None:
+            return False
+
+        ver_key = str(target_row["version_key"])
+        ckey = str(target_row["call_key"])
+        if errored:
+            conn.execute(
+                "UPDATE read_events SET outcome = 'errored', auth_done = 0 WHERE conversation_id = ? AND epoch = ? AND call_key = ?;",
+                (conv_id, epoch, ckey),
+            )
+            return False
+
+        prev_comp = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM read_events
+            WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND version_key = ? AND outcome = 'completed';
+            """,
+            (conv_id, epoch, slice_key, ver_key),
+        ).fetchone()["c"]
+
+        conn.execute(
+            "UPDATE read_events SET outcome = 'completed', auth_done = 0 WHERE conversation_id = ? AND epoch = ? AND call_key = ?;",
+            (conv_id, epoch, ckey),
+        )
+        seen_rs = det.setdefault("seen_read_slices", [])
+        if slice_key not in seen_rs:
+            seen_rs.append(slice_key)
+            if len(seen_rs) > 512:
+                del seen_rs[:-512]
+        if int(prev_comp or 0) == 0:
+            record_verified_progress(det)
+            return True
+        return False
+
+    # Authoritative PostToolUse path (`from_posttool=True`)
     if tc_id:
         target_row = conn.execute(
             """
-            SELECT call_key, version_key, outcome FROM read_events
+            SELECT call_key, version_key, outcome, auth_done FROM read_events
             WHERE conversation_id = ? AND epoch = ? AND tool_call_id = ?
             ORDER BY seq_num DESC LIMIT 1;
             """,
@@ -2032,58 +2107,143 @@ def match_and_update_read_event(
         ).fetchone()
 
     if target_row is None and step_idx >= 0:
-        target_row = conn.execute(
-            """
-            SELECT call_key, version_key, outcome FROM read_events
-            WHERE conversation_id = ? AND epoch = ? AND step_idx = ? AND slice_key = ? AND outcome = 'inflight'
-            ORDER BY seq_num DESC LIMIT 1;
-            """,
-            (conv_id, epoch, step_idx, slice_key),
-        ).fetchone()
+        if errored:
+            target_row = conn.execute(
+                """
+                SELECT call_key, version_key, outcome, auth_done FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND step_idx = ? AND slice_key = ?
+                  AND outcome IN ('inflight', 'completed', 'errored') AND auth_done = 0
+                ORDER BY CASE WHEN outcome IN ('inflight', 'completed') THEN 0 ELSE 1 END, seq_num DESC LIMIT 1;
+                """,
+                (conv_id, epoch, step_idx, slice_key),
+            ).fetchone()
+        else:
+            target_row = conn.execute(
+                """
+                SELECT call_key, version_key, outcome, auth_done FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND step_idx = ? AND slice_key = ?
+                  AND (outcome = 'inflight' OR (outcome = 'completed' AND auth_done = 0))
+                ORDER BY CASE WHEN outcome = 'inflight' THEN 0 ELSE 1 END, seq_num DESC LIMIT 1;
+                """,
+                (conv_id, epoch, step_idx, slice_key),
+            ).fetchone()
 
     if target_row is None:
-        target_row = conn.execute(
-            """
-            SELECT call_key, version_key, outcome FROM read_events
-            WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND outcome = 'inflight'
-            ORDER BY seq_num DESC LIMIT 1;
-            """,
-            (conv_id, epoch, slice_key),
-        ).fetchone()
+        if errored:
+            target_row = conn.execute(
+                """
+                SELECT call_key, version_key, outcome, auth_done FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND slice_key = ?
+                  AND outcome IN ('inflight', 'completed', 'errored') AND auth_done = 0
+                ORDER BY CASE WHEN outcome IN ('inflight', 'completed') THEN 0 ELSE 1 END, seq_num DESC LIMIT 1;
+                """,
+                (conv_id, epoch, slice_key),
+            ).fetchone()
+        else:
+            target_row = conn.execute(
+                """
+                SELECT call_key, version_key, outcome, auth_done FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND slice_key = ?
+                  AND (outcome = 'inflight' OR (outcome = 'completed' AND auth_done = 0))
+                ORDER BY CASE WHEN outcome = 'inflight' THEN 0 ELSE 1 END, seq_num DESC LIMIT 1;
+                """,
+                (conv_id, epoch, slice_key),
+            ).fetchone()
 
     if target_row is None:
-        return
+        if not errored:
+            any_comp = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND outcome = 'completed';
+                """,
+                (conv_id, epoch, slice_key),
+            ).fetchone()["c"]
+            seen_rs = det.setdefault("seen_read_slices", [])
+            if int(any_comp or 0) == 0 and slice_key not in seen_rs:
+                seen_rs.append(slice_key)
+                if len(seen_rs) > 512:
+                    del seen_rs[:-512]
+                record_verified_progress(det)
+                return True
+        return False
 
     old_outcome = str(target_row["outcome"])
+    if old_outcome == "denied":
+        return False
+
     ver_key = str(target_row["version_key"])
     ckey = str(target_row["call_key"])
 
     if errored:
         conn.execute(
-            "UPDATE read_events SET outcome = 'errored' WHERE conversation_id = ? AND epoch = ? AND call_key = ?;",
+            "UPDATE read_events SET outcome = 'errored', auth_done = 1 WHERE conversation_id = ? AND epoch = ? AND call_key = ?;",
             (conv_id, epoch, ckey),
         )
-        return
+        rem_comp = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM read_events
+            WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND version_key = ? AND outcome = 'completed';
+            """,
+            (conv_id, epoch, slice_key, ver_key),
+        ).fetchone()["c"]
+        if int(rem_comp or 0) == 0:
+            conn.execute(
+                """
+                DELETE FROM read_events
+                WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND version_key = ? AND outcome = 'denied';
+                """,
+                (conv_id, epoch, slice_key, ver_key),
+            )
+            if sess is not None and str(sess.get("pending_read_slice") or "") == slice_key:
+                sess.update(
+                    {
+                        "pending_read_slice": "",
+                        "pending_read_version": "",
+                        "pending_read_path": "",
+                        "pending_read_norm_key": "",
+                        "pending_read_label": "",
+                        "pending_read_count": 0,
+                    }
+                )
+            if slice_key in det.get("seen_read_slices", []):
+                det["seen_read_slices"] = [s for s in det.get("seen_read_slices", []) if s != slice_key]
+        return False
 
-    if old_outcome != "inflight":
-        return
+    if old_outcome == "inflight":
+        prev_comp = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM read_events
+            WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND version_key = ? AND outcome = 'completed';
+            """,
+            (conv_id, epoch, slice_key, ver_key),
+        ).fetchone()["c"]
 
-    prev_comp = conn.execute(
-        """
-        SELECT COUNT(*) AS c FROM read_events
-        WHERE conversation_id = ? AND epoch = ? AND slice_key = ? AND version_key = ? AND outcome = 'completed';
-        """,
-        (conv_id, epoch, slice_key, ver_key),
-    ).fetchone()["c"]
+        conn.execute(
+            "UPDATE read_events SET outcome = 'completed', auth_done = 1 WHERE conversation_id = ? AND epoch = ? AND call_key = ?;",
+            (conv_id, epoch, ckey),
+        )
+        seen_rs = det.setdefault("seen_read_slices", [])
+        if slice_key not in seen_rs:
+            seen_rs.append(slice_key)
+            if len(seen_rs) > 512:
+                del seen_rs[:-512]
+        if int(prev_comp or 0) == 0:
+            record_verified_progress(det)
+            return True
+        return False
 
-    conn.execute(
-        "UPDATE read_events SET outcome = 'completed' WHERE conversation_id = ? AND epoch = ? AND call_key = ?;",
-        (conv_id, epoch, ckey),
-    )
-
-    # First completed read of a new slice/version counts as verified progress for text windows
-    if int(prev_comp or 0) == 0:
-        clear_text_windows_on_progress(det)
+    if old_outcome == "completed":
+        conn.execute(
+            "UPDATE read_events SET auth_done = 1 WHERE conversation_id = ? AND epoch = ? AND call_key = ?;",
+            (conv_id, epoch, ckey),
+        )
+        seen_rs = det.setdefault("seen_read_slices", [])
+        if slice_key not in seen_rs:
+            seen_rs.append(slice_key)
+            if len(seen_rs) > 512:
+                del seen_rs[:-512]
+    return False
 
 
 def build_read_deny_reason(label: str, attempt: int, terminate_at: int, use_zh: bool) -> str:
@@ -2374,6 +2534,7 @@ def _reset_session_for_unlock(
 
 
 def persist_session_row(conn: sqlite3.Connection, sess: Dict[str, Any], det: Dict[str, Any]) -> None:
+    sess.setdefault("boundary_window_sig", "")
     sess["detector_state_json"] = json.dumps(det, ensure_ascii=False, separators=(",", ":"))
     conn.execute(
         """
@@ -2382,6 +2543,7 @@ def persist_session_row(conn: sqlite3.Connection, sess: Dict[str, Any], det: Dic
             ingested_offset = :ingested_offset,
             ingested_step_idx = :ingested_step_idx,
             first_line_sig = :first_line_sig,
+            boundary_window_sig = :boundary_window_sig,
             canonical_transcript_path = :canonical_transcript_path,
             last_initial_num_steps = :last_initial_num_steps,
             tripped_initial_num_steps = :tripped_initial_num_steps,
@@ -2436,8 +2598,10 @@ def handle_pretooluse_locked(
     conv_id = str(sess["conversation_id"])
     epoch = int(sess["epoch"])
     call_key, step_idx, tc_id = make_tool_call_key(hook_in, slice_key)
-    ing_idx = int(sess["ingested_step_idx"])
-    eff_step_idx = step_idx if step_idx >= 0 else ((ing_idx + 1) if ing_idx >= 0 else -1)
+    if step_idx > int(sess["last_seen_step_idx"]):
+        sess["last_seen_step_idx"] = step_idx
+    base_idx = max(int(sess["ingested_step_idx"]), int(sess["last_seen_step_idx"]))
+    eff_step_idx = step_idx if step_idx >= 0 else ((base_idx + 1) if base_idx >= 0 else 0)
 
     deny_at = int(cfg.get("read_deny_threshold", 3))
     term_at = int(cfg.get("read_terminate_threshold", 5))
@@ -2543,7 +2707,11 @@ def handle_posttooluse_locked(
             else build_readonly_slice_identity(tname, tool_call.get("args"), cwd, ws_paths)[0]
         )
         _, step_idx, tc_id = make_tool_call_key(hook_in, slice_key)
-        match_and_update_read_event(
+        if step_idx > int(sess["last_seen_step_idx"]):
+            sess["last_seen_step_idx"] = step_idx
+        raw_ro_out, has_ro_out = extract_posttool_output_str(hook_in)
+        ro_errored = bool(err_str) or (is_tool_output_error(raw_ro_out) if has_ro_out else False)
+        first_read_prog = match_and_update_read_event(
             conn=conn,
             det=det,
             conv_id=conv_id,
@@ -2551,8 +2719,34 @@ def handle_posttooluse_locked(
             slice_key=slice_key,
             tc_id=tc_id,
             step_idx=step_idx,
-            errored=bool(err_str),
+            errored=ro_errored,
+            from_posttool=True,
+            sess=sess,
         )
+        c_ro = classify_tool_call(tool_call)
+        if c_ro is not None and (tc_id or step_idx >= 0):
+            _, _, ro_sig = c_ro
+            now_ro = time.time()
+            ro_rec = {
+                "uid": uuid.uuid4().hex[:12],
+                "step_idx": step_idx,
+                "cat": "READONLY_FILE",
+                "tname": tname,
+                "sig": ro_sig,
+                "norm_key": "",
+                "errored": ro_errored,
+                "out_sig": None,
+                "ts": now_ro,
+                "disk_changed": first_read_prog,
+            }
+            pt_map = det["posttool_outcomes"]
+            if tc_id:
+                pt_map[f"id:{tc_id}"] = ro_rec
+            if step_idx >= 0:
+                pt_map[f"s:{step_idx}|{ro_sig}"] = ro_rec
+            if len(pt_map) > 32:
+                for old_k in list(pt_map.keys())[:-32]:
+                    pt_map.pop(old_k, None)
         sess["updated_at"] = time.time()
         return {}
 
@@ -2561,74 +2755,84 @@ def handle_posttooluse_locked(
         return {}
     cat, _, sig = c
     _, step_idx, tc_id = make_tool_call_key(hook_in, sig)
+    if step_idx > int(sess["last_seen_step_idx"]):
+        sess["last_seen_step_idx"] = step_idx
     raw_out, has_out = extract_posttool_output_str(hook_in)
     scrubbed_out = scrub_runner_headers(raw_out) if has_out else ""
-    out_sig = short_sig(scrubbed_out) if scrubbed_out else ""
+    out_sig: Optional[str] = (f"h:{short_sig(scrubbed_out)}" if scrubbed_out else "empty") if has_out else None
     errored = bool(err_str) or (is_tool_output_error(raw_out) if has_out else False)
     now = time.time()
 
     disk_changed: Optional[bool] = None
     norm_key = ""
-    if cat == "MUTATING" and precomputed_post is not None:
-        norm_key = str(precomputed_post.get("norm_key") or "")
-        live_digest = str(precomputed_post.get("disk_digest") or "")
-        if not errored and norm_key:
-            prev_disk = det["last_disk_digest_by_path"].get(norm_key)
-            if live_digest:
-                disk_changed = (prev_disk is None) or (prev_disk != live_digest)
-                det["last_disk_digest_by_path"][norm_key] = live_digest
-            else:
-                # e.g. delete_file removed the file on disk
-                disk_changed = prev_disk != "__deleted__"
-                det["last_disk_digest_by_path"][norm_key] = "__deleted__"
+    if cat == "MUTATING":
+        if precomputed_post is not None:
+            norm_key = str(precomputed_post.get("norm_key") or "")
+            live_digest = str(precomputed_post.get("disk_digest") or "")
+            if not errored and norm_key:
+                prev_disk = det["last_disk_digest_by_path"].get(norm_key)
+                if live_digest:
+                    disk_changed = (prev_disk is None) or (prev_disk != live_digest)
+                    det["last_disk_digest_by_path"][norm_key] = live_digest
+                else:
+                    # e.g. delete_file removed the file on disk
+                    disk_changed = prev_disk != "__deleted__"
+                    det["last_disk_digest_by_path"][norm_key] = "__deleted__"
 
-            if disk_changed:
-                conn.execute(
-                    "DELETE FROM read_events WHERE conversation_id = ? AND epoch = ? AND norm_path = ?;",
-                    (conv_id, epoch, norm_key),
-                )
-                # Targeted pending_read invalidation: ONLY clear if edited path matches pending_read_norm_key!
-                if str(sess.get("pending_read_norm_key") or "") == norm_key:
-                    sess.update(
-                        {
-                            "pending_read_slice": "",
-                            "pending_read_version": "",
-                            "pending_read_path": "",
-                            "pending_read_norm_key": "",
-                            "pending_read_label": "",
-                            "pending_read_count": 0,
-                        }
+                if disk_changed:
+                    conn.execute(
+                        "DELETE FROM read_events WHERE conversation_id = ? AND epoch = ? AND norm_path = ?;",
+                        (conv_id, epoch, norm_key),
                     )
-                sess["verified_progress_seq"] = int(sess["verified_progress_seq"]) + 1
-                clear_text_windows_on_progress(det)
+                    # Targeted pending_read invalidation: ONLY clear if edited path matches pending_read_norm_key!
+                    if str(sess.get("pending_read_norm_key") or "") == norm_key:
+                        sess.update(
+                            {
+                                "pending_read_slice": "",
+                                "pending_read_version": "",
+                                "pending_read_path": "",
+                                "pending_read_norm_key": "",
+                                "pending_read_label": "",
+                                "pending_read_count": 0,
+                            }
+                        )
+                    det["seen_read_slices"] = [
+                        s for s in det.get("seen_read_slices", []) if f"|{norm_key}|" not in s
+                    ]
+                    sess["verified_progress_seq"] = int(sess["verified_progress_seq"]) + 1
+                    record_verified_progress(det)
+        else:
+            args_d = unwrap_args_dict(tool_call.get("args"))
+            rp = unwrap_str_arg(args_d, "Path", "AbsolutePath", "FilePath", "TargetFile", "File")
+            if rp:
+                norm_key = resolve_target_path(rp, cwd, ws_paths)[1]
 
     uid = uuid.uuid4().hex[:12]
     outcome_rec = {
         "uid": uid,
+        "step_idx": step_idx,
         "cat": cat,
         "tname": tname,
         "sig": sig,
-        "raw_tc": tool_call,
+        "norm_key": norm_key,
         "errored": errored,
         "out_sig": out_sig,
-        "has_out": has_out,
         "ts": now,
         "disk_changed": disk_changed,
-        "norm_key": norm_key,
     }
     pt_map = det["posttool_outcomes"]
     if tc_id:
         pt_map[f"id:{tc_id}"] = outcome_rec
     if step_idx >= 0:
         pt_map[f"s:{step_idx}|{sig}"] = outcome_rec
-    if len(pt_map) > 128:
-        for old_k in list(pt_map.keys())[:-96]:
+    if len(pt_map) > 32:
+        for old_k in list(pt_map.keys())[:-32]:
             pt_map.pop(old_k, None)
 
     unconsumed = det["unconsumed_posttool_events"]
     unconsumed.append(outcome_rec)
-    if len(unconsumed) > 64:
-        del unconsumed[:-64]
+    if len(unconsumed) > 32:
+        del unconsumed[:-32]
 
     sess["updated_at"] = now
     return {}
@@ -2660,6 +2864,11 @@ def run_hook_mode(explicit_event: str = "") -> int:
     BOUND_HOOK_EVENT = event_name
 
     cfg = load_runtime_config()
+    if cfg.get("_config_error"):
+        sys.stderr.write(
+            f"[loop-guard-agy] config.json error ({cfg['_config_error']}); running in fail-open dry_run mode\n"
+        )
+        cfg["dry_run"] = True
     if not cfg.get("enabled", True):
         emit_json(fallback_payload_for_event(event_name))
         return 0
@@ -2690,11 +2899,12 @@ def run_hook_mode(explicit_event: str = "") -> int:
 
     try:
         snap_row = conn.execute(
-            "SELECT ingested_offset, first_line_sig, pending_read_path, pending_read_slice, pending_read_norm_key FROM sessions WHERE conversation_id = ?;",
+            "SELECT ingested_offset, first_line_sig, boundary_window_sig, pending_read_path, pending_read_slice, pending_read_norm_key FROM sessions WHERE conversation_id = ?;",
             (conv_id,),
         ).fetchone()
         snap_offset = int(snap_row["ingested_offset"]) if snap_row is not None else 0
         snap_first_sig = str(snap_row["first_line_sig"] or "") if snap_row is not None else ""
+        snap_boundary_sig = str(snap_row["boundary_window_sig"] or "") if snap_row is not None else ""
         snap_pending_path = str(snap_row["pending_read_path"] or "") if snap_row is not None else ""
         snap_pending_slice = str(snap_row["pending_read_slice"] or "") if snap_row is not None else ""
 
@@ -2742,14 +2952,27 @@ def run_hook_mode(explicit_event: str = "") -> int:
             )
 
         inc_rewound = False
+        inc_branch_replaced = False
         inc_first_sig = ""
+        inc_boundary_sig = ""
         inc_file_size = 0
         inc_new_offset = 0
         inc_records: List[Tuple[int, int, Dict[str, Any]]] = []
         if transcript_path:
             try:
-                inc_rewound, inc_first_sig, inc_file_size, inc_new_offset, inc_records = read_incremental_transcript(
-                    transcript_path, start_offset=snap_offset, prev_first_sig=snap_first_sig
+                (
+                    inc_rewound,
+                    inc_branch_replaced,
+                    inc_first_sig,
+                    inc_boundary_sig,
+                    inc_file_size,
+                    inc_new_offset,
+                    inc_records,
+                ) = read_incremental_transcript(
+                    transcript_path,
+                    start_offset=snap_offset,
+                    prev_first_sig=snap_first_sig,
+                    prev_boundary_sig=snap_boundary_sig,
                 )
             except OSError:
                 transcript_path = None
@@ -2762,6 +2985,7 @@ def run_hook_mode(explicit_event: str = "") -> int:
             # Guard against concurrent writer advancing `sess["ingested_offset"]` past our Phase B `inc_file_size`!
             db_offset = int(sess["ingested_offset"])
             db_first_sig = str(sess["first_line_sig"] or "")
+            db_boundary_sig = str(sess.get("boundary_window_sig") or "")
             if (
                 transcript_path
                 and _tx_try == 0
@@ -2769,15 +2993,30 @@ def run_hook_mode(explicit_event: str = "") -> int:
                     (inc_file_size < db_offset)
                     or (snap_offset > db_offset)
                     or (db_first_sig and inc_first_sig and db_first_sig != inc_first_sig and not inc_rewound)
+                    or (db_boundary_sig and snap_boundary_sig != db_boundary_sig)
+                    or (inc_rewound and snap_offset != db_offset)
                 )
             ):
                 # Release lock and refresh `os.stat` + incremental read outside `BEGIN IMMEDIATE`
                 conn.execute("ROLLBACK;")
                 try:
-                    inc_rewound, inc_first_sig, inc_file_size, inc_new_offset, inc_records = read_incremental_transcript(
-                        transcript_path, start_offset=db_offset, prev_first_sig=db_first_sig
+                    (
+                        inc_rewound,
+                        inc_branch_replaced,
+                        inc_first_sig,
+                        inc_boundary_sig,
+                        inc_file_size,
+                        inc_new_offset,
+                        inc_records,
+                    ) = read_incremental_transcript(
+                        transcript_path,
+                        start_offset=db_offset,
+                        prev_first_sig=db_first_sig,
+                        prev_boundary_sig=db_boundary_sig,
                     )
                     snap_offset = db_offset
+                    snap_first_sig = db_first_sig
+                    snap_boundary_sig = db_boundary_sig
                 except OSError:
                     transcript_path = None
                 continue
@@ -2825,7 +3064,7 @@ def run_hook_mode(explicit_event: str = "") -> int:
         )
 
         # 1. Guard against alternate-path stale snapshot copies while canonical transcript on disk grew,
-        #    then check true `/rewind` (`inc_file_size < sess["ingested_offset"]` or `first_line_sig` change)
+        #    then check true `/rewind` (`inc_file_size < sess["ingested_offset"]`, `first_line_sig`, or `boundary_window_sig` change)
         db_offset = int(sess["ingested_offset"])
         db_first_sig = str(sess["first_line_sig"] or "")
         canon_tp = str(sess.get("canonical_transcript_path") or "")
@@ -2844,6 +3083,7 @@ def run_hook_mode(explicit_event: str = "") -> int:
             and (
                 (db_offset > 0 and inc_file_size < db_offset)
                 or (db_first_sig and inc_first_sig and inc_first_sig != db_first_sig)
+                or inc_rewound
             )
         )
 
@@ -2854,23 +3094,51 @@ def run_hook_mode(explicit_event: str = "") -> int:
             rew_user = max((int(s.get("step_index", -1)) for s in all_steps if s.get("type") == "USER_INPUT"), default=-1)
             rew_chk = max((int(s.get("step_index", -1)) for s in all_steps if s.get("type") == "CHECKPOINT"), default=-1)
             seen_w: List[str] = []
+            last_rew_u_content = ""
             for s in all_steps:
                 if s.get("type") == "USER_INPUT":
-                    sess["user_cjk"] = 1 if has_cjk(str(s.get("content") or "")) else 0
+                    u_txt = str(s.get("content") or "")
+                    sess["user_cjk"] = 1 if has_cjk(u_txt) else 0
+                    if u_txt:
+                        last_rew_u_content = u_txt
                 for wid in extract_wakeup_ids(s):
                     if wid not in seen_w:
                         seen_w.append(wid)
             det["seen_wakeup_ids"] = seen_w[-256:]
             det["pending_wakeup_credits"] = 0
-            _reset_session_for_unlock(conn, sess, det, new_cursor_idx=rew_latest, now=now)
+
+            if inc_branch_replaced and inc_file_size >= db_offset:
+                anchor = max(rew_user, rew_chk, -1)
+                _reset_session_for_unlock(conn, sess, det, new_cursor_idx=anchor, now=now)
+                rew_writes: List[Tuple[str, int]] = []
+                rew_reads: List[Dict[str, Any]] = []
+                for s in all_steps:
+                    sidx = int(s.get("step_index", -1))
+                    if sidx <= anchor:
+                        continue
+                    ingest_step_into_detector(
+                        det=det,
+                        st=s,
+                        cfg=cfg,
+                        cwd=cwd,
+                        ws_paths=ws_paths,
+                        confirmed_written_paths=rew_writes,
+                        unambiguous_reads=rew_reads,
+                    )
+            else:
+                _reset_session_for_unlock(conn, sess, det, new_cursor_idx=rew_latest, now=now)
+
             sess["ingested_offset"] = inc_new_offset
             sess["ingested_step_idx"] = rew_latest
             sess["last_seen_step_idx"] = rew_latest
             sess["last_user_step_idx"] = rew_user
             sess["last_checkpoint_idx"] = rew_chk
             sess["first_line_sig"] = inc_first_sig
+            sess["boundary_window_sig"] = inc_boundary_sig
             if input_sig:
                 sess["last_user_input_sig"] = input_sig
+            elif last_rew_u_content:
+                sess["last_user_input_sig"] = short_sig(last_rew_u_content)
         elif transcript_path:
             if not sess.get("canonical_transcript_path"):
                 sess["canonical_transcript_path"] = transcript_path
@@ -2894,6 +3162,7 @@ def run_hook_mode(explicit_event: str = "") -> int:
                     sess["last_seen_step_idx"] = sidx
 
                 stype = str(st.get("type") or "")
+                u_content = str(st.get("content") or "") if stype == "USER_INPUT" else ""
                 if stype == "USER_INPUT" and sidx > int(sess["last_user_step_idx"]):
                     sess["last_user_step_idx"] = sidx
                 elif stype == "CHECKPOINT" and sidx > int(sess["last_checkpoint_idx"]):
@@ -2913,6 +3182,8 @@ def run_hook_mode(explicit_event: str = "") -> int:
 
                 if step_flags["saw_user_or_checkpoint"]:
                     _reset_session_for_unlock(conn, sess, det, new_cursor_idx=max(int(sess["cursor_step_idx"]), sidx), now=now)
+                    if stype == "USER_INPUT" and u_content:
+                        sess["last_user_input_sig"] = short_sig(u_content)
                     confirmed_writes.clear()
                     unambiguous_reads.clear()
                 elif step_flags["saw_new_wakeup"] and int(sess["tripped"]) == 1:
@@ -2921,15 +3192,29 @@ def run_hook_mode(explicit_event: str = "") -> int:
                     confirmed_writes.clear()
                     unambiguous_reads.clear()
 
-            if max_end_offset > db_offset:
-                sess["ingested_offset"] = max_end_offset
-            elif inc_new_offset > db_offset:
+            if inc_new_offset > db_offset:
                 sess["ingested_offset"] = inc_new_offset
+                sess["boundary_window_sig"] = inc_boundary_sig
+            elif max_end_offset > db_offset:
+                sess["ingested_offset"] = max_end_offset
+            elif inc_boundary_sig and inc_new_offset == int(sess["ingested_offset"]):
+                sess["boundary_window_sig"] = inc_boundary_sig
+
+            prev_db_ing_step = int(sess["ingested_step_idx"])
             sess["ingested_step_idx"] = prev_ing_step
+            if prev_ing_step > prev_db_ing_step and det.get("unconsumed_posttool_events"):
+                cutoff_pt_step = prev_ing_step - 2
+                if cutoff_pt_step >= 0:
+                    det["unconsumed_posttool_events"] = [
+                        e
+                        for e in det["unconsumed_posttool_events"]
+                        if not (0 <= int(e.get("step_idx", -1)) <= cutoff_pt_step)
+                    ]
+
             if inc_first_sig and not sess["first_line_sig"]:
                 sess["first_line_sig"] = inc_first_sig
 
-            # Apply 1-tool unambiguous read completions from transcript
+            # Apply 1-tool unambiguous read completions from transcript (never overwriting finalized PostToolUse rows)
             for ur in unambiguous_reads:
                 ur_tc = ur["tc"]
                 ur_tname = str(ur_tc.get("name") or "").strip().lower()
@@ -2944,13 +3229,15 @@ def run_hook_mode(explicit_event: str = "") -> int:
                     tc_id=ur_tc_id,
                     step_idx=int(ur["step_idx"]),
                     errored=bool(ur["errored"]),
+                    from_posttool=False,
+                    sess=sess,
                 )
 
             # Invalidate ONLY read_events recorded BEFORE/AT `write_sidx`!
             for w_nkey, w_sidx in confirmed_writes:
                 if w_sidx >= 0:
                     conn.execute(
-                        "DELETE FROM read_events WHERE conversation_id = ? AND epoch = ? AND norm_path = ? AND step_idx >= 0 AND step_idx <= ?;",
+                        "DELETE FROM read_events WHERE conversation_id = ? AND epoch = ? AND norm_path = ? AND (step_idx < 0 OR step_idx <= ?);",
                         (conv_id, int(sess["epoch"]), w_nkey, w_sidx),
                     )
                 else:
@@ -3260,13 +3547,43 @@ def run_selftest() -> int:
     assert not inspect_transcript_for_loops(s_prog, cfg)["tripped"], "Self-test 4 false-positived on paginated reads"
 
     # 5. Runner header scrubbing, error detection & URL credential masking
-    assert scrub_runner_headers("Created At: 2026-01-15T10:00:01+00:00\nGPU 40% at 10:00:02") == "GPU 40% at 10:00:02"
+    assert scrub_runner_headers("Created At: 2026-01-15T10:00:00Z\nGPU 40% at 10:00:02") == "GPU 40% at 10:00:02"
     assert not is_tool_output_error("Traceback (most recent call last):\nError: sample grep hit\nCommand exited with code 0.")
     assert is_tool_output_error("Command exited with code 2.")
+    assert is_tool_output_error("Created At: 2026-01-15T10:00:00Z\nEncountered error in step execution: file not found")
     masked = mask_url("https://admin:secret123@hook.example.com:8443/path/token")
     assert "admin" not in masked and "secret123" not in masked and masked == "https://hook.example.com:8443/***"
 
-    print("Loop Guard AGY v1.3.0 self-test PASSED.")
+    # 6. Interleaved new-slice read resets tool stagnation, whereas failed read does not
+    s_interleave: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Check service"}]
+    step_no = 1
+    for _ in range(4):
+        s_interleave.append({"step_index": step_no, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "mcp_ping", "args": {"target": "a"}}]})
+        s_interleave.append({"step_index": step_no + 1, "type": "GENERIC", "content": "same_response"})
+        step_no += 2
+    s_interleave.append({"step_index": step_no, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": "mod_a.py"}}]})
+    s_interleave.append({"step_index": step_no + 1, "type": "GENERIC", "content": "def helper(): return 1"})
+    step_no += 2
+    for _ in range(4):
+        s_interleave.append({"step_index": step_no, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "mcp_ping", "args": {"target": "a"}}]})
+        s_interleave.append({"step_index": step_no + 1, "type": "GENERIC", "content": "same_response"})
+        step_no += 2
+    assert not inspect_transcript_for_loops(s_interleave, cfg)["tripped"], "Self-test 6a failed on interleaved new read"
+
+    s_err_read: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Check service"}]
+    step_no = 1
+    for _ in range(4):
+        s_err_read.append({"step_index": step_no, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "mcp_ping", "args": {"target": "a"}}]})
+        s_err_read.append({"step_index": step_no + 1, "type": "GENERIC", "content": "same_response"})
+        step_no += 2
+    s_err_read.append({"step_index": step_no, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": "missing.py"}}]})
+    s_err_read.append({"step_index": step_no + 1, "type": "GENERIC", "content": "Encountered error in step execution: missing.py not found"})
+    step_no += 2
+    s_err_read.append({"step_index": step_no, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "mcp_ping", "args": {"target": "a"}}]})
+    s_err_read.append({"step_index": step_no + 1, "type": "GENERIC", "content": "same_response"})
+    assert inspect_transcript_for_loops(s_err_read, cfg)["tripped"], "Self-test 6b failed on errored read non-reset"
+
+    print("Loop Guard AGY v1.3.1 self-test PASSED.")
     return 0
 
 
@@ -3282,8 +3599,9 @@ def run_cli_mode(args: argparse.Namespace) -> int:
             print("Invalid format. Use: --set key=value (e.g. --set read_deny_threshold=3)")
             return 1
         k, v = [x.strip() for x in args.set_param.split("=", 1)]
-        disk_cfg = load_disk_config()
-        candidate = dict(disk_cfg)
+        disk_cfg, cfg_err = load_disk_config_status()
+        candidate = dict(DEFAULT_CONFIG) if (cfg_err or disk_cfg.get("_config_error")) else dict(disk_cfg)
+        candidate.pop("_config_error", None)
         candidate[k] = v
         try:
             validated = sanitize_config_dict(candidate, strict=True)
@@ -3370,7 +3688,9 @@ def run_cli_mode(args: argparse.Namespace) -> int:
         conn.close()
 
     journal_mode = "WAL" if is_sqlite_wal_safe() else "DELETE (WAL-reset safe fallback)"
-    print("=== Loop Guard AGY v1.3.0 Status ===")
+    print("=== Loop Guard AGY v1.3.1 Status ===")
+    if cfg.get("_config_error"):
+        print(f"Config status                  : ERROR ({cfg['_config_error']}) — fail-open dry_run active")
     print(f"Enabled                        : {cfg.get('enabled', True)} (dry_run={cfg.get('dry_run', False)})")
     print(f"State directory                : {get_data_dir()}")
     print(f"SQLite engine                  : {sqlite3.sqlite_version} ({journal_mode})")
@@ -3406,7 +3726,7 @@ def run_cli_mode(args: argparse.Namespace) -> int:
 
 def main() -> int:
     global BOUND_HOOK_EVENT
-    parser = argparse.ArgumentParser(description="Loop Guard AGY v1.3.0 CLI & lifecycle hook")
+    parser = argparse.ArgumentParser(description="Loop Guard AGY v1.3.1 CLI & lifecycle hook")
     parser.add_argument(
         "--hook-event",
         choices=["PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation"],

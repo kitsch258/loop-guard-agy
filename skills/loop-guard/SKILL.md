@@ -7,11 +7,11 @@ description: >-
   a stopped conversation.
 ---
 
-# Loop Guard AGY (v1.3.0)
+# Loop Guard AGY (v1.3.1)
 
 Locate `loop_guard.py` relative to this skill directory (`../../scripts/loop_guard.py`), whether installed globally (`~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py`) or in a workspace (`.agents/plugins/loop-guard-agy/scripts/loop_guard.py`). Compatible with Python `>= 3.8` standard library (`python3`, `python`, or `py -3`).
 
-All hook executions and CLI commands share a single unified state directory at `~/.gemini/antigravity/plugin_data/loop-guard-agy` (`state_v13.sqlite3` and `config.json`), overridable via `AGY_LOOP_GUARD_DATA_DIR`.
+All hook executions and CLI commands share a single unified state directory at `~/.gemini/antigravity/plugin_data/loop-guard-agy` (`state_v13.sqlite3` and `config.json`, supporting UTF-8 with or without BOM and falling back to fail-open `dry_run` mode if `config.json` is corrupted), overridable via `AGY_LOOP_GUARD_DATA_DIR`.
 
 ## Commands
 

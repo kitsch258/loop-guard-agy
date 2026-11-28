@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.0`).
+"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.1`).
 
-Covers all v1.2.0 regression vectors plus every finding across all three external v1.3.0 audits:
+Covers all v1.2.0 and v1.3.0 regression vectors plus all 11 v1.3.1 GPT & secondary audit findings:
   1. Single-spawn `hooks.json` (no `--probe`), >2 MiB `lastUserInput`, broken `python3` -> `python`
-     shim fallback (Debian/Ubuntu-safe), POSIX & Windows no-Python static JSON fallback, unified
-     `AGY_LOOP_GUARD_DATA_DIR` (ignoring `PLUGIN_DATA`), missing `conversationId` path isolation &
-     fail-open, and `USER_INPUT`-only `use_zh` detection.
+     shim fallback (Debian/Ubuntu-safe), POSIX (`sh`/`cat` isolated `PATH`) & Windows no-Python static
+     JSON fallback, unified `AGY_LOOP_GUARD_DATA_DIR` (ignoring `PLUGIN_DATA`), missing `conversationId`
+     path isolation & fail-open, and `USER_INPUT`-only `use_zh` detection.
   2. High #1: 4-state `read_events` ledger (`inflight`, `completed`, `errored`, `denied`), 5 errored
      reads never denying, 6 concurrent `PreToolUse` calls with 0 completions all allowing, post-completion
      deny (#3-#4) + `PreInvocation` terminate (#5), and `read_window_steps` (40-step) sliding window.
@@ -32,6 +32,14 @@ Covers all v1.2.0 regression vectors plus every finding across all three externa
      with restored `mtime_ns` detected; pure exit-layer `dry_run=true` bypassing prior lock and logging
      5th-read termination; per-channel `alert_outbox` without duplicate Bark push + stale `sending`
      recovery + `mask_url` stripping `user:pass@` credentials.
+ 10. v1.3.1 GPT & Secondary Audit Regressions: no-ID failed reads (transcript-before-`PostToolUse.error`,
+     out-of-order & duplicate error safety); interleaved `list_dir` + `read_file(new_file)` x 6 vs same-file;
+     unobservable `PostToolUse` output vs explicit empty `""`; UTF-8 BOM `config.json` & corrupted config
+     fail-open/repair; `/rewind` + fast regrowth past `ingested_offset`; single reset when transcript &
+     `lastUserInput` arrive together; zero `raw_tc` source bloat in `detector_state_json`; 300 KB single
+     Line 1 modified at byte 101 with restored `mtime_ns`; large thresholds (`65` / `18`); 6-chunk unclosed
+     code fence with ~84% odd/even boilerplate; no-`stepIdx` read aging/edit invalidation & `>8.5 MiB`
+     `"content"`-first JSONL line with `"step_index"` at tail.
 """
 
 from __future__ import annotations
@@ -218,8 +226,23 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         # 3. Single Python spawn verification + broken `python3` -> working `python` shim (Debian/Ubuntu-safe!)
         pt_cmd = lg_hooks["PreToolUse"][0]["hooks"][0]["command"]
         pre_inv_cmd = lg_hooks["PreInvocation"][0]["command"]
-        shell_pt = ["cmd", "/c", pt_cmd] if os.name == "nt" else ["sh", "-c", pt_cmd]
-        shell_pi = ["cmd", "/c", pre_inv_cmd] if os.name == "nt" else ["sh", "-c", pre_inv_cmd]
+
+        def _link_or_copy(src: str, dst: str) -> None:
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+
+        if os.name == "nt":
+            sh_exe = ""
+            cat_exe = ""
+            shell_pt = ["cmd", "/c", pt_cmd]
+            shell_pi = ["cmd", "/c", pre_inv_cmd]
+        else:
+            sh_exe = shutil.which("sh") or "/bin/sh"
+            cat_exe = shutil.which("cat") or "/bin/cat"
+            shell_pt = [sh_exe, "-c", pt_cmd]
+            shell_pi = [sh_exe, "-c", pre_inv_cmd]
 
         # 3a. Verify `python3` is spawned ONLY ONCE per hook invocation
         count_bin = os.path.join(self.tmp_dir, "count_bin")
@@ -250,6 +273,8 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             with open(os.path.join(fake_bin, "python.cmd"), "w", encoding="utf-8") as f:
                 f.write(f'@"{sys.executable}" %*\n')
         else:
+            _link_or_copy(sh_exe, os.path.join(fake_bin, "sh"))
+            _link_or_copy(cat_exe, os.path.join(fake_bin, "cat"))
             p3_sh = os.path.join(fake_bin, "python3")
             py_sh = os.path.join(fake_bin, "python")
             with open(p3_sh, "w", encoding="utf-8") as f:
@@ -281,8 +306,8 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
             env_no_py["PATH"] = sys32
         else:
-            cat_exe = shutil.which("cat") or "/bin/cat"
-            os.symlink(cat_exe, os.path.join(no_py_bin, "cat"))
+            _link_or_copy(sh_exe, os.path.join(no_py_bin, "sh"))
+            _link_or_copy(cat_exe, os.path.join(no_py_bin, "cat"))
             env_no_py["PATH"] = no_py_bin
 
         proc_fb_pt = subprocess.run(shell_pt, input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=REPO_ROOT, env=env_no_py, timeout=10, check=True)
@@ -1142,7 +1167,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             hook_srv.shutdown()
             hook_srv.server_close()
 
-        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.0
+        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.1
         legacy_dir = os.path.join(self.data_dir, "sessions")
         os.makedirs(legacy_dir, exist_ok=True)
         with open(os.path.join(legacy_dir, "conv-legacy-01.json"), "w", encoding="utf-8") as f:
@@ -1166,9 +1191,829 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "plugin.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["version"], "1.3.0")
+        self.assertEqual(manifest["version"], "1.3.1")
         self.assertIsInstance(manifest["repository"], str)
         self.assertEqual(manifest["license"], "MIT")
+
+    def test_10_v131_gpt_and_secondary_audit_regressions(self) -> None:
+        """End-to-end verification of all 11 `v1.3.1` GPT & secondary audit regression vectors:
+        (a) GPT High #1: No-ID failed reads + transcript-before-`PostToolUse.error` + out-of-order + duplicate error safety.
+        (b) GPT High #2: Interleaved `list_dir` -> `read_file(new_file)` x 6 allowed vs same unchanged file stopped.
+        (c) GPT High #3: Unobservable `PostToolUse` output (`{}`) vs confirmed empty `"output": ""` (`identical_tool_spin`).
+        (d) GPT High #4: UTF-8 BOM `config.json` `{"enabled": false}` + corrupted `config.json` fail-open & `--set` repair.
+        (e) GPT Med #1: `/rewind` + fast regrowth past old `ingested_offset` unlocks old trip and catches new loop.
+        (f) GPT Med #2: Single reset per new `USER_INPUT` when transcript & `lastUserInput` arrive together.
+        (g) GPT Med #3: Zero `raw_tc` source-code bloat (`< 16 KiB`, no secret marker) in `detector_state_json`.
+        (h) GPT Med #4: 300 KB single Line 1 modified at byte 101 with restored `mtime_ns` detected as changed.
+        (i) GPT Med #5: Large configured thresholds (`max_identical_command_calls=65` & `max_similar_replies=18`).
+        (j) Secondary Audit P1-2: 6-chunk unclosed code fence with ~84% odd/even template boilerplate allowed.
+        (k) Secondary Audit P2-1 & P2-2a: No-`stepIdx` read aging / transcript-edit clearing + `>8.5 MiB` `"content"`-first line.
+        """
+        # ------------------------------------------------------------------
+        # (a) GPT High #1: No-ID failed reads + transcript-before-PostToolUse.error
+        #     + out-of-order + duplicate error delivery
+        # ------------------------------------------------------------------
+        f_no_id = os.path.join(self.tmp_dir, "no_id_restricted.txt")
+        with open(f_no_id, "w", encoding="utf-8") as f:
+            f.write("secret payload\n")
+
+        t_noid = os.path.join(self.tmp_dir, "no_id_failed_reads.jsonl")
+        write_jsonl(t_noid, [{"step_index": 0, "type": "USER_INPUT", "content": "Inspect restricted file"}])
+        noid_tc = {"name": "read_file", "args": {"Path": f_no_id}}
+
+        # Attempt #1 (no toolCall.id): PreToolUse -> append ambiguous GENERIC text & ingest -> PostToolUse.error
+        pre_a1 = invoke_hook_json(
+            "PreToolUse",
+            {"conversationId": "c-noid-err", "transcriptPath": t_noid, "stepIdx": 1, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+            self.data_dir,
+        )
+        self.assertEqual(pre_a1["decision"], "allow")
+        append_jsonl(
+            t_noid,
+            [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [noid_tc]},
+                {"step_index": 2, "type": "GENERIC", "content": "Error reading target"},
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-noid-err", "transcriptPath": t_noid, "workspacePaths": [self.tmp_dir]}, self.data_dir),
+            {},
+        )
+        invoke_hook_json(
+            "PostToolUse",
+            {
+                "conversationId": "c-noid-err",
+                "transcriptPath": t_noid,
+                "stepIdx": 2,
+                "error": "permission denied",
+                "toolCall": noid_tc,
+                "workspacePaths": [self.tmp_dir],
+            },
+            self.data_dir,
+        )
+
+        # Attempt #2 (no toolCall.id): PreToolUse -> append real host error format & ingest -> PostToolUse.error
+        pre_a2 = invoke_hook_json(
+            "PreToolUse",
+            {"conversationId": "c-noid-err", "transcriptPath": t_noid, "stepIdx": 3, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+            self.data_dir,
+        )
+        self.assertEqual(pre_a2["decision"], "allow")
+        append_jsonl(
+            t_noid,
+            [
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [noid_tc]},
+                {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "content": "Created At: 2026-01-15T10:00:00Z\nEncountered error in step execution: permission denied",
+                },
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-noid-err", "transcriptPath": t_noid, "workspacePaths": [self.tmp_dir]}, self.data_dir),
+            {},
+        )
+        invoke_hook_json(
+            "PostToolUse",
+            {
+                "conversationId": "c-noid-err",
+                "transcriptPath": t_noid,
+                "stepIdx": 4,
+                "error": "permission denied",
+                "toolCall": noid_tc,
+                "workspacePaths": [self.tmp_dir],
+            },
+            self.data_dir,
+        )
+
+        # Attempts #3 & #4 (no toolCall.id) with out-of-order PostToolUse.error delivery + Attempt #5
+        pre_a3 = invoke_hook_json(
+            "PreToolUse",
+            {"conversationId": "c-noid-err", "transcriptPath": t_noid, "stepIdx": 5, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+            self.data_dir,
+        )
+        pre_a4 = invoke_hook_json(
+            "PreToolUse",
+            {"conversationId": "c-noid-err", "transcriptPath": t_noid, "stepIdx": 7, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+            self.data_dir,
+        )
+        self.assertEqual(pre_a3["decision"], "allow")
+        self.assertEqual(pre_a4["decision"], "allow")
+        # Deliver #4 error BEFORE #3 error
+        for err_sidx in (7, 5):
+            invoke_hook_json(
+                "PostToolUse",
+                {
+                    "conversationId": "c-noid-err",
+                    "transcriptPath": t_noid,
+                    "stepIdx": err_sidx,
+                    "error": "permission denied",
+                    "toolCall": noid_tc,
+                    "workspacePaths": [self.tmp_dir],
+                },
+                self.data_dir,
+            )
+
+        pre_a5 = invoke_hook_json(
+            "PreToolUse",
+            {"conversationId": "c-noid-err", "transcriptPath": t_noid, "stepIdx": 9, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+            self.data_dir,
+        )
+        self.assertEqual(pre_a5["decision"], "allow")
+        invoke_hook_json(
+            "PostToolUse",
+            {
+                "conversationId": "c-noid-err",
+                "transcriptPath": t_noid,
+                "stepIdx": 9,
+                "error": "permission denied",
+                "toolCall": noid_tc,
+                "workspacePaths": [self.tmp_dir],
+            },
+            self.data_dir,
+        )
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-noid-err", "transcriptPath": t_noid, "workspacePaths": [self.tmp_dir]}, self.data_dir),
+            {},
+        )
+
+        # a.2: Duplicate PostToolUse.error without id must NOT corrupt an earlier genuinely completed read
+        # #1 PreToolUse + PostToolUse ok -> auth_done = 1
+        self.assertEqual(
+            invoke_hook_json(
+                "PreToolUse",
+                {"conversationId": "c-noid-dup", "stepIdx": 1, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            )["decision"],
+            "allow",
+        )
+        invoke_hook_json(
+            "PostToolUse",
+            {"conversationId": "c-noid-dup", "stepIdx": 1, "output": "secret payload\n", "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+            self.data_dir,
+        )
+        # #2 PreToolUse + duplicate PostToolUse.error x 2
+        self.assertEqual(
+            invoke_hook_json(
+                "PreToolUse",
+                {"conversationId": "c-noid-dup", "stepIdx": 3, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            )["decision"],
+            "allow",
+        )
+        for _ in range(2):
+            invoke_hook_json(
+                "PostToolUse",
+                {"conversationId": "c-noid-dup", "stepIdx": 3, "error": "permission denied", "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            )
+        # #3 PreToolUse + PostToolUse ok -> auth_done = 2
+        self.assertEqual(
+            invoke_hook_json(
+                "PreToolUse",
+                {"conversationId": "c-noid-dup", "stepIdx": 5, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            )["decision"],
+            "allow",
+        )
+        invoke_hook_json(
+            "PostToolUse",
+            {"conversationId": "c-noid-dup", "stepIdx": 5, "output": "secret payload\n", "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+            self.data_dir,
+        )
+        # #4 PreToolUse must return "deny" because #1 and #3 genuinely completed!
+        self.assertEqual(
+            invoke_hook_json(
+                "PreToolUse",
+                {"conversationId": "c-noid-dup", "stepIdx": 7, "toolCall": noid_tc, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            )["decision"],
+            "deny",
+        )
+
+        # ------------------------------------------------------------------
+        # (b) GPT High #2: Interleaved list_dir -> read_file(new_file) x 6
+        #     (pure transcript AND live hooks) vs same unchanged file
+        # ------------------------------------------------------------------
+        diff_files: List[str] = []
+        for i in range(6):
+            fp = os.path.join(self.tmp_dir, f"f_{i}.py")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(f"VAL = {i}\n")
+            diff_files.append(fp)
+        dir_listing = "\n".join(f"f_{i}.py" for i in range(6))
+        ld_tc = {"name": "list_dir", "args": {"DirectoryPath": self.tmp_dir}}
+
+        # b.1: Pure transcript replay via PreInvocation (6 different files) -> {}
+        t_ld_pure = os.path.join(self.tmp_dir, "ld_read_6_diff_pure.jsonl")
+        s_ld_pure: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Survey directory files"}]
+        s_idx = 1
+        for i, fp in enumerate(diff_files):
+            s_ld_pure.append({"step_index": s_idx, "type": "PLANNER_RESPONSE", "tool_calls": [ld_tc]})
+            s_ld_pure.append({"step_index": s_idx + 1, "type": "GENERIC", "content": dir_listing})
+            s_ld_pure.append({"step_index": s_idx + 2, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": fp}}]})
+            s_ld_pure.append({"step_index": s_idx + 3, "type": "GENERIC", "content": f"VAL = {i}\n"})
+            s_idx += 4
+        write_jsonl(t_ld_pure, s_ld_pure)
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "c-ld-pure-ok", "transcriptPath": t_ld_pure, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            ),
+            {},
+        )
+
+        # b.2: Live PreToolUse/PostToolUse hooks + transcript (6 different files) -> {}
+        t_ld_live = os.path.join(self.tmp_dir, "ld_read_6_diff_live.jsonl")
+        write_jsonl(t_ld_live, [{"step_index": 0, "type": "USER_INPUT", "content": "Survey directory files live"}])
+        s_idx = 1
+        for i, fp in enumerate(diff_files):
+            ld_call = {"id": f"ld_{i}", "name": "list_dir", "args": {"DirectoryPath": self.tmp_dir}}
+            rf_call = {"id": f"rf_{i}", "name": "read_file", "args": {"Path": fp}}
+            self.assertEqual(
+                invoke_hook_json(
+                    "PreToolUse",
+                    {"conversationId": "c-ld-live-ok", "transcriptPath": t_ld_live, "stepIdx": s_idx, "toolCall": ld_call, "workspacePaths": [self.tmp_dir]},
+                    self.data_dir,
+                )["decision"],
+                "allow",
+            )
+            invoke_hook_json(
+                "PostToolUse",
+                {"conversationId": "c-ld-live-ok", "transcriptPath": t_ld_live, "stepIdx": s_idx + 1, "output": dir_listing, "toolCall": ld_call, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            )
+            append_jsonl(
+                t_ld_live,
+                [
+                    {"step_index": s_idx, "type": "PLANNER_RESPONSE", "tool_calls": [ld_call]},
+                    {"step_index": s_idx + 1, "type": "GENERIC", "content": dir_listing},
+                ],
+            )
+            self.assertEqual(
+                invoke_hook_json(
+                    "PreToolUse",
+                    {"conversationId": "c-ld-live-ok", "transcriptPath": t_ld_live, "stepIdx": s_idx + 2, "toolCall": rf_call, "workspacePaths": [self.tmp_dir]},
+                    self.data_dir,
+                )["decision"],
+                "allow",
+            )
+            invoke_hook_json(
+                "PostToolUse",
+                {"conversationId": "c-ld-live-ok", "transcriptPath": t_ld_live, "stepIdx": s_idx + 3, "output": f"VAL = {i}\n", "toolCall": rf_call, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            )
+            append_jsonl(
+                t_ld_live,
+                [
+                    {"step_index": s_idx + 2, "type": "PLANNER_RESPONSE", "tool_calls": [rf_call]},
+                    {"step_index": s_idx + 3, "type": "GENERIC", "content": f"VAL = {i}\n"},
+                ],
+            )
+            self.assertEqual(
+                invoke_hook_json(
+                    "PreInvocation",
+                    {"conversationId": "c-ld-live-ok", "transcriptPath": t_ld_live, "workspacePaths": [self.tmp_dir]},
+                    self.data_dir,
+                ),
+                {},
+            )
+            s_idx += 4
+
+        # b.3: Contrast — 6 rounds alternating list_dir and read_file on the SAME unchanged file -> caught & terminated!
+        t_ld_same = os.path.join(self.tmp_dir, "ld_read_6_same.jsonl")
+        s_ld_same: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Survey same file repeatedly"}]
+        s_idx = 1
+        for i in range(6):
+            s_ld_same.append({"step_index": s_idx, "type": "PLANNER_RESPONSE", "tool_calls": [ld_tc]})
+            s_ld_same.append({"step_index": s_idx + 1, "type": "GENERIC", "content": dir_listing})
+            s_ld_same.append({"step_index": s_idx + 2, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": diff_files[0]}}]})
+            s_ld_same.append({"step_index": s_idx + 3, "type": "GENERIC", "content": "VAL = 0\n"})
+            s_idx += 4
+        write_jsonl(t_ld_same, s_ld_same)
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "c-ld-same-bad", "transcriptPath": t_ld_same, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            ).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # ------------------------------------------------------------------
+        # (c) GPT High #3: Unobservable PostToolUse output vs confirmed empty output
+        # ------------------------------------------------------------------
+        for i in range(1, 17):
+            invoke_hook_json(
+                "PostToolUse",
+                {
+                    "conversationId": "c-unobs-cmd",
+                    "stepIdx": i * 2,
+                    "toolCall": {"id": f"uo_{i}", "name": "run_command", "args": {"CommandLine": "python worker.py"}},
+                },
+                self.data_dir,
+            )
+        self.assertEqual(invoke_hook_json("PreInvocation", {"conversationId": "c-unobs-cmd"}, self.data_dir), {})
+
+        for i in range(1, 16):
+            invoke_hook_json(
+                "PostToolUse",
+                {
+                    "conversationId": "c-empty-cmd",
+                    "stepIdx": i * 2,
+                    "output": "",
+                    "toolCall": {"id": f"em_{i}", "name": "run_command", "args": {"CommandLine": "python worker.py"}},
+                },
+                self.data_dir,
+            )
+        res_emp_cmd = invoke_hook_json("PreInvocation", {"conversationId": "c-empty-cmd"}, self.data_dir)
+        self.assertEqual(res_emp_cmd.get("terminationBehavior"), "terminate")
+        conn_c = sqlite3.connect(os.path.join(self.data_dir, "state_v13.sqlite3"))
+        try:
+            rule_c = conn_c.execute(
+                "SELECT tripped_rule FROM sessions WHERE conversation_id = ?;", ("c-empty-cmd",)
+            ).fetchone()[0]
+            self.assertEqual(rule_c, "identical_tool_spin")
+        finally:
+            conn_c.close()
+
+        # ------------------------------------------------------------------
+        # (d) GPT High #4: UTF-8 BOM config.json {"enabled": false}
+        #     + corrupted config.json fail-open & --status ERROR & --set repair
+        # ------------------------------------------------------------------
+        cfg_file = os.path.join(self.data_dir, "config.json")
+        with open(cfg_file, "w", encoding="utf-8-sig") as f:
+            f.write('{"enabled": false}')
+        with open(cfg_file, "rb") as f:
+            self.assertTrue(f.read().startswith(b"\xef\xbb\xbf"))
+
+        t_bom = os.path.join(self.tmp_dir, "bom_disabled.jsonl")
+        write_jsonl(
+            t_bom,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Check status"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Identical repeated paragraph under BOM disabled config."},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Identical repeated paragraph under BOM disabled config."},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Identical repeated paragraph under BOM disabled config."},
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-bom-off", "transcriptPath": t_bom}, self.data_dir),
+            {},
+        )
+
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            f.write('{"enabled": fal')
+
+        t_corrupt = os.path.join(self.tmp_dir, "corrupt_cfg.jsonl")
+        write_jsonl(
+            t_corrupt,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Check corrupt config"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Identical repeated paragraph under corrupt config."},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Identical repeated paragraph under corrupt config."},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Identical repeated paragraph under corrupt config."},
+            ],
+        )
+        corrupt_out, corrupt_err = invoke_hook_full(
+            "PreInvocation",
+            json.dumps({"conversationId": "c-corrupt-cfg", "transcriptPath": t_corrupt}).encode("utf-8"),
+            self.data_dir,
+        )
+        self.assertEqual(corrupt_out, {})
+        self.assertTrue(
+            ("config.json" in corrupt_err) or ("dry_run" in corrupt_err),
+            f"Expected config.json / dry_run mention in stderr, got: {corrupt_err!r}",
+        )
+
+        st_proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--status"],
+            cwd=REPO_ROOT,
+            env=clean_test_env(self.data_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        self.assertIn("ERROR", st_proc.stdout.decode("utf-8", errors="replace"))
+
+        subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--set", "dry_run=false"],
+            cwd=REPO_ROOT,
+            env=clean_test_env(self.data_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=True,
+        )
+        with open(cfg_file, "r", encoding="utf-8") as f:
+            repaired_cfg = json.load(f)
+        self.assertIs(repaired_cfg.get("dry_run"), False)
+        self.assertIs(repaired_cfg.get("enabled"), True)
+
+        # ------------------------------------------------------------------
+        # (e) GPT Med #1: /rewind + fast regrowth past old ingested_offset
+        # ------------------------------------------------------------------
+        t_fast_rew = os.path.join(self.tmp_dir, "fast_regrowth_rewind.jsonl")
+        write_jsonl(
+            t_fast_rew,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Implement parser"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Short duplicate parser note alpha."},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Short duplicate parser note alpha."},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Short duplicate parser note alpha."},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "Short duplicate parser note alpha."},
+            ],
+        )
+        old_rew_offset = os.path.getsize(t_fast_rew)
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "conv-fast-rew", "transcriptPath": t_fast_rew, "lastUserInput": "Implement parser"},
+                self.data_dir,
+            ).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # Overwrite with same USER_INPUT("Implement parser") + 2 long distinct normal replies (> old_rew_offset bytes)
+        write_jsonl(
+            t_fast_rew,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Implement parser"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "content": "First distinct architectural overview covering lexical scanning rules: " + ("lexer_token_state " * 20),
+                },
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Second distinct implementation note detailing operator precedence climbs: " + ("pratt_binding_power " * 20),
+                },
+            ],
+        )
+        self.assertGreater(os.path.getsize(t_fast_rew), old_rew_offset)
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "conv-fast-rew", "transcriptPath": t_fast_rew, "lastUserInput": "Implement parser"},
+                self.data_dir,
+            ),
+            {},
+        )
+
+        append_jsonl(
+            t_fast_rew,
+            [
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Stuck repeating post-rewind parser summary line."},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "Stuck repeating post-rewind parser summary line."},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Stuck repeating post-rewind parser summary line."},
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "conv-fast-rew", "transcriptPath": t_fast_rew, "lastUserInput": "Implement parser"},
+                self.data_dir,
+            ).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # ------------------------------------------------------------------
+        # (f) GPT Med #2: Single reset per new USER_INPUT when transcript & lastUserInput arrive together
+        # ------------------------------------------------------------------
+        t_single_rst = os.path.join(self.tmp_dir, "single_reset_together.jsonl")
+        write_jsonl(
+            t_single_rst,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Old task"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Completed initial analysis for old task."},
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "conv-single-rst", "transcriptPath": t_single_rst, "lastUserInput": "Old task"},
+                self.data_dir,
+            ),
+            {},
+        )
+        append_jsonl(
+            t_single_rst,
+            [
+                {"step_index": 2, "type": "USER_INPUT", "content": "New task"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Repeating identical response for new task."},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "Repeating identical response for new task."},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Repeating identical response for new task."},
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "conv-single-rst", "transcriptPath": t_single_rst, "lastUserInput": "New task"},
+                self.data_dir,
+            ).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # ------------------------------------------------------------------
+        # (g) GPT Med #3: No raw_tc source-code bloat in detector_state_json
+        # ------------------------------------------------------------------
+        secret_content = "SECRET_SOURCE_MARKER_" + ("A" * 131072)
+        for k in range(1, 6):
+            f_bloat = os.path.join(self.tmp_dir, f"bloat_src_{k}.py")
+            with open(f_bloat, "w", encoding="utf-8") as f:
+                f.write(secret_content)
+            invoke_hook_json(
+                "PostToolUse",
+                {
+                    "conversationId": "conv-no-bloat",
+                    "stepIdx": k * 2,
+                    "toolCall": {
+                        "id": f"wb_{k}",
+                        "name": "write_file",
+                        "args": {"Path": f_bloat, "Content": secret_content},
+                    },
+                    "workspacePaths": [self.tmp_dir],
+                },
+                self.data_dir,
+            )
+
+        conn_g = sqlite3.connect(os.path.join(self.data_dir, "state_v13.sqlite3"))
+        try:
+            row_g = conn_g.execute(
+                "SELECT detector_state_json FROM sessions WHERE conversation_id = ?;",
+                ("conv-no-bloat",),
+            ).fetchone()
+            self.assertIsNotNone(row_g)
+            det_state_str = str(row_g[0])
+            self.assertLess(len(det_state_str), 16384)
+            self.assertNotIn("SECRET_SOURCE_MARKER_", det_state_str)
+        finally:
+            conn_g.close()
+
+        # ------------------------------------------------------------------
+        # (h) GPT Med #4: 300 KB single Line 1 modified at byte 101 with restored mtime_ns
+        # ------------------------------------------------------------------
+        f_300k = os.path.join(self.tmp_dir, "single_line_300k.min.js")
+        buf_300k = bytearray(b"x" * 299_999 + b"\n")
+        self.assertEqual(len(buf_300k), 300_000)
+        with open(f_300k, "wb") as f:
+            f.write(buf_300k)
+
+        l1_args = {"StartLine": 1, "EndLine": 1}
+        for k in range(1, 6):
+            r_l1 = self._do_completed_read("conv-300k-l1", f_300k, f"sl_{k}", k * 2, extra_args=l1_args)
+            self.assertEqual(r_l1["decision"], "allow" if k <= 2 else "deny")
+
+        st_300 = os.stat(f_300k)
+        buf_300k[101] = ord("Y")
+        with open(f_300k, "wb") as f:
+            f.write(buf_300k)
+        os.utime(f_300k, ns=(st_300.st_atime_ns, st_300.st_mtime_ns))
+
+        self.assertEqual(invoke_hook_json("PreInvocation", {"conversationId": "conv-300k-l1"}, self.data_dir), {})
+        self.assertEqual(
+            self._do_completed_read("conv-300k-l1", f_300k, "sl_after_mod", 14, extra_args=l1_args)["decision"],
+            "allow",
+        )
+
+        # ------------------------------------------------------------------
+        # (i) GPT Med #5: Large configured thresholds (65 commands & 18 similar replies)
+        # ------------------------------------------------------------------
+        def _cli_set(kv: str) -> None:
+            subprocess.run(
+                [sys.executable, SCRIPT_PATH, "--set", kv],
+                cwd=REPO_ROOT,
+                env=clean_test_env(self.data_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=True,
+            )
+
+        try:
+            _cli_set("max_identical_command_calls=65")
+            t_cmd65 = os.path.join(self.tmp_dir, "cmd_thresh_65.jsonl")
+            s_cmd65: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Run suite"}]
+            for i in range(60):
+                s_cmd65.append(
+                    {"step_index": i * 2 + 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python verify.py"}}]}
+                )
+                s_cmd65.append({"step_index": i * 2 + 2, "type": "GENERIC", "content": "Command exited with code 1.\nsame failure"})
+            write_jsonl(t_cmd65, s_cmd65)
+            self.assertEqual(
+                invoke_hook_json("PreInvocation", {"conversationId": "c-cmd-65", "transcriptPath": t_cmd65}, self.data_dir),
+                {},
+            )
+
+            more_cmd: List[Dict[str, Any]] = []
+            for i in range(60, 70):
+                more_cmd.append(
+                    {"step_index": i * 2 + 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python verify.py"}}]}
+                )
+                more_cmd.append({"step_index": i * 2 + 2, "type": "GENERIC", "content": "Command exited with code 1.\nsame failure"})
+            append_jsonl(t_cmd65, more_cmd)
+            self.assertEqual(
+                invoke_hook_json("PreInvocation", {"conversationId": "c-cmd-65", "transcriptPath": t_cmd65}, self.data_dir).get("terminationBehavior"),
+                "terminate",
+            )
+            _cli_set("max_identical_command_calls=15")
+
+            _cli_set("max_similar_replies=18")
+            _cli_set("max_empty_continuations=25")
+            _cli_set("max_long_split_continuations=30")
+            t_sim18 = os.path.join(self.tmp_dir, "sim_thresh_18.jsonl")
+            s_sim18: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Summarize"}]
+            for i in range(1, 16):
+                s_sim18.append(
+                    {"step_index": i, "type": "PLANNER_RESPONSE", "content": "Identical diagnostic sentence testing max_similar_replies eighteen."}
+                )
+            write_jsonl(t_sim18, s_sim18)
+            self.assertEqual(
+                invoke_hook_json("PreInvocation", {"conversationId": "c-sim-18", "transcriptPath": t_sim18}, self.data_dir),
+                {},
+            )
+
+            append_jsonl(
+                t_sim18,
+                [
+                    {"step_index": i, "type": "PLANNER_RESPONSE", "content": "Identical diagnostic sentence testing max_similar_replies eighteen."}
+                    for i in range(16, 21)
+                ],
+            )
+            self.assertEqual(
+                invoke_hook_json("PreInvocation", {"conversationId": "c-sim-18", "transcriptPath": t_sim18}, self.data_dir).get("terminationBehavior"),
+                "terminate",
+            )
+        finally:
+            _cli_set("max_identical_command_calls=15")
+            _cli_set("max_similar_replies=3")
+            _cli_set("max_empty_continuations=5")
+            _cli_set("max_long_split_continuations=8")
+
+        # ------------------------------------------------------------------
+        # (j) Secondary Audit P1-2: 6-chunk unclosed code fence with ~84% odd/even template similarity
+        # ------------------------------------------------------------------
+        even_boilerplate = (
+            "def serialize_entity_record(entity_obj, schema_map, strict_flag=True):\n"
+            "    checked = schema_map.validate_payload(entity_obj, strict=strict_flag)\n"
+            "    encoded = json.dumps(checked, sort_keys=True)\n"
+        )
+        odd_boilerplate = (
+            "class CursorBatchFetchAdapter:\n"
+            "    def __init__(self, conn_pool, timeout_sec=15):\n"
+            "        self.conn_pool = conn_pool\n"
+            "        self.timeout_sec = timeout_sec\n"
+            "        self.active_cursor = False\n"
+        )
+        fence_chunks = [
+            "```python\n" + even_boilerplate + "    # step_zero_ingress_http_alpha_1001",
+            odd_boilerplate + "    # one_postgres_reader_batch_1111111",
+            even_boilerplate + "    # phase_two_transform_grpc_bravo_22",
+            odd_boilerplate + "    # three_sqlite_cursor_shard_3333333",
+            even_boilerplate + "    # stage_four_dispatch_amqp_delta_44",
+            odd_boilerplate + "    # five_redis_pipeline_drain_5555555",
+        ]
+        t_fence_pp = os.path.join(self.tmp_dir, "unclosed_fence_6_template.jsonl")
+        s_fence_pp: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Emit full adapter module"}]
+        for idx, ch_txt in enumerate(fence_chunks, start=1):
+            s_fence_pp.append({"step_index": idx, "type": "PLANNER_RESPONSE", "output_tokens": 1800, "content": ch_txt})
+        write_jsonl(t_fence_pp, s_fence_pp)
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-fence-odd-even", "transcriptPath": t_fence_pp}, self.data_dir),
+            {},
+        )
+
+        # ------------------------------------------------------------------
+        # (k) Secondary Audit P2-1 & P2-2a: No-stepIdx read aging / transcript-edit clearing
+        #     + >8.5 MiB JSONL line with "content" FIRST and "step_index" at tail
+        # ------------------------------------------------------------------
+        # k.1: 2 completed reads WITHOUT stepIdx (ingested_step_idx == -1), then PreToolUse at stepIdx=50 -> allow!
+        f_nostep_age = os.path.join(self.tmp_dir, "nostep_age.py")
+        with open(f_nostep_age, "w", encoding="utf-8") as f:
+            f.write("AGE = 1\n")
+
+        for k in (1, 2):
+            p_ns = {
+                "conversationId": "c-nostep-age",
+                "toolCall": {"id": f"nsa_{k}", "name": "read_file", "args": {"Path": f_nostep_age}},
+                "workspacePaths": [self.tmp_dir],
+            }
+            self.assertEqual(invoke_hook_json("PreToolUse", p_ns, self.data_dir)["decision"], "allow")
+            invoke_hook_json("PostToolUse", p_ns, self.data_dir)
+
+        self.assertEqual(
+            invoke_hook_json(
+                "PreToolUse",
+                {
+                    "conversationId": "c-nostep-age",
+                    "stepIdx": 50,
+                    "toolCall": {"id": "nsa_50", "name": "read_file", "args": {"Path": f_nostep_age}},
+                    "workspacePaths": [self.tmp_dir],
+                },
+                self.data_dir,
+            )["decision"],
+            "allow",
+        )
+
+        # k.2: 2 completed reads WITHOUT stepIdx, then transcript with edit_file at step_index=2 -> next PreToolUse allows!
+        f_nostep_ed = os.path.join(self.tmp_dir, "nostep_edit.py")
+        with open(f_nostep_ed, "w", encoding="utf-8") as f:
+            f.write("ED = 1\n")
+
+        for k in (1, 2):
+            p_ne = {
+                "conversationId": "c-nostep-edit",
+                "toolCall": {"id": f"nse_{k}", "name": "read_file", "args": {"Path": f_nostep_ed}},
+                "workspacePaths": [self.tmp_dir],
+            }
+            self.assertEqual(invoke_hook_json("PreToolUse", p_ne, self.data_dir)["decision"], "allow")
+            invoke_hook_json("PostToolUse", p_ne, self.data_dir)
+
+        t_ns_edit = os.path.join(self.tmp_dir, "nostep_edit_transcript.jsonl")
+        write_jsonl(
+            t_ns_edit,
+            [
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "id": "ed_ns_2",
+                            "name": "edit_file",
+                            "args": {"Path": f_nostep_ed, "Target": "ED = 1", "Replacement": "ED = 2"},
+                        }
+                    ],
+                },
+                {"step_index": 3, "type": "GENERIC", "content": "Updated file."},
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json(
+                "PostInvocation",
+                {"conversationId": "c-nostep-edit", "transcriptPath": t_ns_edit, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+            ),
+            {},
+        )
+        self.assertEqual(
+            invoke_hook_json(
+                "PreToolUse",
+                {
+                    "conversationId": "c-nostep-edit",
+                    "stepIdx": 4,
+                    "toolCall": {"id": "nse_after_ed", "name": "read_file", "args": {"Path": f_nostep_ed}},
+                    "workspacePaths": [self.tmp_dir],
+                },
+                self.data_dir,
+            )["decision"],
+            "allow",
+        )
+
+        # k.3: Raw JSONL file with >8.5 MiB line formatted with "content" FIRST and "step_index" at tail
+        t_tail_86m = os.path.join(self.tmp_dir, "content_first_8_6mb.jsonl")
+        payload_86m = "Z" * (8 * 1024 * 1024 + 700_000)
+        with open(t_tail_86m, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Inspect dump"}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cat dump.bin"}}],
+                    }
+                )
+                + "\n"
+            )
+            f.write('{"content": "' + payload_86m + '", "step_index": 2, "type": "GENERIC"}\n')
+            for s_rep in (3, 4, 5):
+                f.write(
+                    json.dumps(
+                        {
+                            "step_index": s_rep,
+                            "type": "PLANNER_RESPONSE",
+                            "content": "Repeated summary after content-first oversized JSONL record.",
+                        }
+                    )
+                    + "\n"
+                )
+
+        res_tail_86m = invoke_hook_json(
+            "PreInvocation",
+            {"conversationId": "c-tail-86m", "transcriptPath": t_tail_86m},
+            self.data_dir,
+        )
+        self.assertEqual(res_tail_86m.get("terminationBehavior"), "terminate")
+        conn_k = sqlite3.connect(os.path.join(self.data_dir, "state_v13.sqlite3"))
+        try:
+            ing_k = conn_k.execute(
+                "SELECT ingested_step_idx FROM sessions WHERE conversation_id = ?;", ("c-tail-86m",)
+            ).fetchone()[0]
+            self.assertGreaterEqual(int(ing_k), 5)
+        finally:
+            conn_k.close()
 
 
 if __name__ == "__main__":

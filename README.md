@@ -39,7 +39,7 @@ Manage its enabled state under **Customizations → Installed** in Antigravity D
 
 ## How It Works
 
-Each hook entry in `hooks.json` spawns Python once with `--hook-event` (`PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`), performs incremental `transcript.jsonl` byte-offset ingestion and file hashing outside SQLite write locks, and stores per-session state in `~/.gemini/antigravity/plugin_data/loop-guard-agy/state_v13.sqlite3`:
+Each hook entry in `hooks.json` runs under the host's standard shell (`sh` on Linux/macOS, `cmd.exe` on Windows), spawns Python once with `--hook-event` (`PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`), performs incremental `transcript.jsonl` byte-offset ingestion and file hashing outside SQLite write locks, and stores per-session state in `~/.gemini/antigravity/plugin_data/loop-guard-agy/state_v13.sqlite3` (`config.json` supports UTF-8 with or without BOM and falls back to fail-open `dry_run` mode if corrupted):
 
 | Condition | Default Rule | Action |
 | :--- | :--- | :--- |
@@ -51,7 +51,7 @@ Each hook entry in `hooks.json` spawns Python once with `--hook-event` (`PreTool
 
 ### False-Positive Safeguards
 
-- **Tool-call & progress isolation**: Turns invoking substantive tools (such as paginated `read_file`, multi-directory commands, MCP polling, or `edit_file`) never feed text-similarity counters. Confirmed content-changing writes, commands/MCP calls with changing output, and first reads of new slices clear repetition windows; iterative `edit -> test` loops and evolving training logs run without a hard call cap.
+- **Tool-call & progress isolation**: Turns invoking substantive tools (such as paginated `read_file`, multi-directory commands, MCP polling, or `edit_file`) never feed text-similarity counters. Confirmed content-changing writes, commands/MCP calls with changing output, and first reads of new files/slices reset both text repetition windows and tool stagnation counters; iterative `edit -> test` loops and evolving training logs run without a hard call cap.
 - **Completion-verified sliding read window**: Concurrent `PreToolUse` calls before `PostToolUse` completes (`completed == 0`) and failed reads (`error` in `PostToolUse`) do not trigger denials, and re-reading a file beyond `read_window_steps` (`40` steps) is allowed.
 - **Exact content SHA-1**: Full reads of files `<= 4 MiB` hash the entire file and partial reads hash the requested line or `ByteOffset` window, catching in-place edits even when `mtime_ns` is preserved.
 - **Non-blocking per-channel outbox**: Optional Bark and webhook notifications are stored as independent `(trip_id, channel)` rows and delivered by a detached background worker with credential-masked CLI output and anonymized session hashes by default.
@@ -67,7 +67,7 @@ python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --status
 
 # Adjust thresholds or enable pure exit-layer dry-run mode
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set read_window_steps=40
-python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set dry_run=false
+python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set dry_run=true
 
 # Optional: configure Bark or generic JSON webhook alerts (credentials/paths masked in CLI output;
 # outbound payloads omit file paths unless include_details_in_alerts=true)

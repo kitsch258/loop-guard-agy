@@ -39,7 +39,7 @@ git clone https://github.com/kitsch258/loop-guard-agy.git ~/.gemini/config/plugi
 
 ## 检测规则
 
-`hooks.json` 为四个钩子单次启动 Python 并绑定 `--hook-event`（`PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`），在 SQLite 写锁外执行 `transcript.jsonl` 字节偏移增量解析与文件 SHA-1 计算，并将状态统一存储于 `~/.gemini/antigravity/plugin_data/loop-guard-agy/state_v13.sqlite3`：
+`hooks.json` 中的钩子命令由宿主标准 Shell（Linux/macOS 为 `sh`，Windows 为 `cmd.exe`）执行，为四个钩子单次启动 Python 并绑定 `--hook-event`（`PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`），在 SQLite 写锁外执行 `transcript.jsonl` 字节偏移增量解析与文件 SHA-1 计算，并将状态统一存储于 `~/.gemini/antigravity/plugin_data/loop-guard-agy/state_v13.sqlite3`（`config.json` 兼容带或不带 BOM 的 UTF-8 编码，若文件损坏则自动降级为故障开放 `dry_run` 观察模式）：
 
 | 场景 | 默认条件 | 处理方式 |
 | :--- | :--- | :--- |
@@ -51,7 +51,7 @@ git clone https://github.com/kitsch258/loop-guard-agy.git ~/.gemini/config/plugi
 
 ### 防误判机制
 
-- **工具轮次隔离与实质进展优先**：包含实质工具调用的轮次（如分段翻页 `read_file`、跨目录命令检查、MCP 状态轮询或 `edit_file`）不计入文本相似度窗口；输出持续变化的命令（如长时训练日志监控或反复 `edit -> pytest` 调试）无固定次数硬上限。
+- **工具轮次隔离与实质进展优先**：包含实质工具调用的轮次（如分段翻页 `read_file`、跨目录命令检查、MCP 状态轮询或 `edit_file`）不计入文本相似度窗口；内容实质变更的写文件、输出变化的命令/工具调用以及首次读取新文件或新区间均会重置文本重复窗口与工具停滞计数，长时训练日志监控或反复 `edit -> pytest` 调试无固定次数硬上限。
 - **完成态确认与滑动步数窗口**：`PostToolUse` 尚未完成的并发读取（`completed == 0`）及报错失败的读取不会触发拒绝；间隔超过 `read_window_steps`（默认 `40` 步）后重新读取同一配置文件正常放行。
 - **精确内容指纹**：`<= 4 MiB` 的整文件读取计算完整 SHA-1，按行或 `ByteOffset` 读取计算对应区间 SHA-1，即使外部工具做了同大小且保留 `mtime_ns` 的修改也能准确识别。
 - **按通道独立投递与脱敏**：Bark 与 Webhook 按 `(trip_id, channel)` 独立入队并由后台子进程异步投递（单通道重试不会导致另一通道重复推送）；CLI 回显自动隐藏 URL 凭据与路径参数，默认不外发本地文件名。
@@ -67,7 +67,7 @@ python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --status
 
 # 修改阈值或切换纯出口层观察模式（dry_run=true 时记录 stderr 并始终放行）
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set read_window_steps=40
-python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set dry_run=false
+python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set dry_run=true
 
 # 可选：配置 Bark 或通用 Webhook 推送（终端回显自动脱敏；默认不外发文件路径）
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set bark_url=https://api.day.app/YOUR_KEY
