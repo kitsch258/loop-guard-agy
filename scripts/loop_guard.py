@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Loop Guard AGY (v1.3.3) — Conversation loop guard plugin for Google Antigravity.
+"""Loop Guard AGY (v1.3.4) — Conversation loop guard plugin for Google Antigravity.
 
 Standard-library Python >= 3.8 lifecycle hook (`PreToolUse`, `PostToolUse`,
 `PreInvocation`, `PostInvocation`) compatible with Windows, macOS, and Linux
 across Antigravity Desktop, Web Remote-Control, IDE, and CLI (`agy`).
 
-Key v1.3.3 design properties:
+Key v1.3.4 design properties:
   1. Single-spawn `--hook-event` binding with static JSON fallbacks, 16 MiB
      stdin buffer, isolated path-derived fallback IDs when `conversationId` is
      absent, and unified state storage under `~/.gemini/antigravity/plugin_data/loop-guard-agy`
@@ -19,15 +19,15 @@ Key v1.3.3 design properties:
      denying (#3-#4) or Stage 2 live-disk re-verified termination (#5), with
      full-file SHA-1 (<= 4 MiB) or slice SHA-1 fingerprinting.
   4. Tiered per-rule enforcement (`enforce_rules` / `AGY_LOOP_GUARD_ENFORCE_RULES`),
-     explicit-wait time awareness (`max_wait_seconds`, counting only single-step
-     `Completed At - Created At >= 30s`, explicit `sleep`/`Start-Sleep`/`timeout`,
-     or `>= 30s` timer wakeups — never inter-call model thinking time), and
-     async `[Message]` `wakeup_loop` detection (`>= 60s` scheduled timers stay
-     observe-only even under `enforce_rules=all`).
-  5. Same-wakeup lock retention, automatic unlock on new user input, checkpoints,
-     distinct subagent completion wakeups, or new-turn step growth; cooldown-gated
-     (`alert_cooldown_sec`) per-channel `(trip_id, channel)` outbox; and pure
-     exit-layer `dry_run`.
+     explicit-wait time & call budgets (`max_wait_seconds`, `max_wait_calls`,
+     requiring `streak >= 3` and capping command sleep by measured duration),
+     background task (`bg_task`) spawn/completion correlation, bounded-progress
+     exemption, and async `[Message]` `wakeup_loop` detection (`>= 60s` scheduled
+     timers stay observe-only even under `enforce_rules=all`).
+  5. Same-wakeup lock retention, automatic unlock on new user input, `/btw`
+     queued messages, checkpoints, distinct subagent wakeups, or new-turn step
+     growth; opt-in observe alerts (`alert_on_observe` / `AGY_LOOP_GUARD_ALERT_ON_OBSERVE`)
+     with cooldown-gated `(trip_id, channel)` outbox; and pure exit-layer `dry_run`.
 """
 
 from __future__ import annotations
@@ -73,6 +73,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,
     "dry_run": False,
     "enforce_rules": "empty_continuation,verbatim_repeat,readonly_file_loop",
+    "alert_on_observe": False,
     "max_empty_continuations": 5,
     "max_long_split_continuations": 8,
     "long_output_tokens_threshold": 7000,
@@ -86,6 +87,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "max_identical_tool_calls": 5,
     "max_tool_cycle_repeats": 4,
     "max_wait_seconds": 5400,
+    "max_wait_calls": 90,
     "max_wakeup_loop_repeats": 6,
     "alert_cooldown_sec": 300,
     "reentry_backoff_after": 3,
@@ -109,6 +111,7 @@ CONFIG_BOUNDS: Dict[str, Tuple[float, float]] = {
     "max_identical_tool_calls": (3, 50),
     "max_tool_cycle_repeats": (2, 30),
     "max_wait_seconds": (60, 86400),
+    "max_wait_calls": (5, 1000),
     "max_wakeup_loop_repeats": (3, 50),
     "alert_cooldown_sec": (0, 86400),
     "reentry_backoff_after": (1, 20),
@@ -167,6 +170,28 @@ RUNNER_HEADER_RE: Pattern[str] = re.compile(r"^(?:Created|Completed)\s+At:\s+[^\
 RUNNER_TS_EXTRACT_RE: Pattern[str] = re.compile(r"^(?:Completed|Created)\s+At:\s+(\S+)", re.MULTILINE)
 RUNNER_CREATED_AT_RE: Pattern[str] = re.compile(r"^Created\s+At:\s+(\S+)", re.MULTILINE)
 RUNNER_COMPLETED_AT_RE: Pattern[str] = re.compile(r"^Completed\s+At:\s+(\S+)", re.MULTILINE)
+RUNNER_TRUNC_PATH_RE: Pattern[str] = re.compile(
+    r"(?:file:///)?(?![(\[])[^\s\"'<>]*?[/\\]\.system_generated[/\\]steps[/\\]\d+[/\\]output\.txt"
+)
+RUNNER_BG_SPAWN_RE: Pattern[str] = re.compile(
+    r"^Tool is running as a background task with task id:\s*(\S+)",
+    re.MULTILINE,
+)
+RUNNER_TASK_LOG_RE: Pattern[str] = re.compile(
+    r"^(?:Task logs are available at:|Log:)\s*\S*[/\\]\.system_generated[/\\]tasks[/\\]task-\d+\.log[^\r\n]*(?:\r?\n|$)",
+    re.MULTILINE,
+)
+BG_TASK_FINISH_RE: Pattern[str] = re.compile(
+    r'^Task id\s+"([^"]+)"\s+finished with result:\s*',
+    re.MULTILINE,
+)
+USER_BTW_RE: Pattern[str] = re.compile(r"(?:^|\n|<SYSTEM_MESSAGE>\s*)/btw\b", re.IGNORECASE)
+BOUNDED_FRAC_RE: Pattern[str] = re.compile(
+    r"(?<![/\w])(\d+)\s*(?:\b(?:of|out\s+of)\b|/)\s*(\d+)(?![/\w]|\.\d)",
+    re.IGNORECASE,
+)
+BOUNDED_ZH_FRAC_RE: Pattern[str] = re.compile(r"第\s*(\d+)\s*(?:[/]|[^\d\r\n]{0,6}?共)\s*(\d+)")
+BOUNDED_PCT_RE: Pattern[str] = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*%")
 RUNNER_EXIT_ERROR_RE: Pattern[str] = re.compile(r"^Command exited with code [1-9]\d*\b", re.MULTILINE)
 RUNNER_STEP_ERROR_RE: Pattern[str] = re.compile(r"\AEncountered error in (?:step|tool) execution:", re.IGNORECASE)
 CMD_POSIX_SLEEP_RE: Pattern[str] = re.compile(
@@ -182,7 +207,12 @@ CMD_PWSH_SLEEP_RE: Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 CMD_WIN_TIMEOUT_RE: Pattern[str] = re.compile(
-    r"(?<![-\w.])timeout(?:\.exe)?\s+(?:(?:/t|/nobreak)\s+)*(\d+)\b",
+    r"(?<![-\w./\\])timeout(?:\.exe)?\s+"
+    r"(?:"
+    r"(?:(?:/t|/nobreak)\s+)+(\d+)(?:\s+(?:/t|/nobreak))*(?=\s*(?:[;&|)\r\n]|2>&1|\d*>\s*\S+|$))"
+    r"|(\d+)\s+/nobreak(?=\s*(?:[;&|)\r\n]|2>&1|\d*>\s*\S+|$))"
+    r"|(\d+)(?=\s*(?:[;&|)\r\n]|$))"
+    r")",
     re.IGNORECASE,
 )
 ISO_TS_RE: Pattern[str] = re.compile(
@@ -394,6 +424,13 @@ def load_runtime_config() -> Dict[str, Any]:
     env_enforce = os.environ.get("AGY_LOOP_GUARD_ENFORCE_RULES")
     if env_enforce is not None and env_enforce.strip() != "":
         cfg["enforce_rules"] = _canonicalize_enforce_rules_str(env_enforce, strict=False)
+    env_alert_obs = os.environ.get("AGY_LOOP_GUARD_ALERT_ON_OBSERVE")
+    if env_alert_obs is not None and env_alert_obs.strip() != "":
+        low_obs = env_alert_obs.strip().lower()
+        if low_obs in ("1", "true", "yes", "on"):
+            cfg["alert_on_observe"] = True
+        elif low_obs in ("0", "false", "no", "off"):
+            cfg["alert_on_observe"] = False
     return cfg
 
 
@@ -948,12 +985,17 @@ def make_tool_call_key(hook_in: Dict[str, Any], slice_or_tool_sig: str) -> Tuple
 
 
 def scrub_runner_headers(text: str) -> str:
-    """Strip ONLY Antigravity's `Created At:` and `Completed At:` runner lines,
-    preserving timestamps, dates, and clock output inside actual tool output.
+    """Strip Antigravity runner timestamps, background task headers/log paths, and
+    step-specific truncated output paths while preserving actual tool output.
     """
     if not text:
         return ""
-    return RUNNER_HEADER_RE.sub("", text).strip()
+    s = BG_TASK_FINISH_RE.sub("Task finished with result:\n", text)
+    s = RUNNER_HEADER_RE.sub("", s)
+    s = RUNNER_TASK_LOG_RE.sub("", s)
+    s = RUNNER_TRUNC_PATH_RE.sub("<truncated_step_output>", s)
+    s = RUNNER_BG_SPAWN_RE.sub("Tool is running as a background task with task id: <bg_task>", s)
+    return s.strip()
 
 
 def is_tool_output_error(text: str) -> bool:
@@ -963,6 +1005,8 @@ def is_tool_output_error(text: str) -> bool:
     if RUNNER_EXIT_ERROR_RE.search(text):
         return True
     scrubbed = scrub_runner_headers(text)
+    if scrubbed.startswith("Task finished with result:"):
+        scrubbed = scrubbed[len("Task finished with result:") :].lstrip()
     return bool(scrubbed and RUNNER_STEP_ERROR_RE.search(scrubbed))
 
 
@@ -1004,19 +1048,22 @@ def extract_step_or_runner_ts(step: Dict[str, Any], raw_output: str = "") -> Opt
     return None
 
 
-def extract_step_exec_duration_sec(obj: Dict[str, Any], raw_output: str = "") -> float:
-    """Measure single-step execution duration ONLY from explicit start+end timestamps or durationMs."""
-    best = 0.0
-    containers: List[Dict[str, Any]] = [obj]
-    tr = obj.get("toolResponse")
+def extract_measured_exec_duration_sec(step: Dict[str, Any], raw_text: str = "") -> Optional[float]:
+    """Return measured single-step execution duration (`>= 0.0`) ONLY when explicit
+    start+end timestamps or `durationMs` are present; return `None` otherwise.
+    """
+    best: Optional[float] = None
+    containers: List[Dict[str, Any]] = [step]
+    tr = step.get("toolResponse")
     if isinstance(tr, dict):
         containers.append(tr)
 
     for container in containers:
         for ms_key in ("durationMs", "duration_ms"):
             ms_val = container.get(ms_key)
-            if isinstance(ms_val, (int, float)) and not isinstance(ms_val, bool) and math.isfinite(ms_val) and ms_val > 0:
-                best = max(best, float(ms_val) / 1000.0)
+            if isinstance(ms_val, (int, float)) and not isinstance(ms_val, bool) and math.isfinite(ms_val) and ms_val >= 0:
+                dur = float(ms_val) / 1000.0
+                best = dur if best is None else max(best, dur)
         c_raw = container.get("created_at") if "created_at" in container else container.get("createdAt")
         e_raw = container.get("completed_at") if "completed_at" in container else container.get("completedAt")
         c_ts: Optional[float] = None
@@ -1030,23 +1077,31 @@ def extract_step_exec_duration_sec(obj: Dict[str, Any], raw_output: str = "") ->
         elif isinstance(e_raw, str) and e_raw.strip():
             e_ts = parse_iso8601_epoch(e_raw)
         if c_ts is not None and e_ts is not None and e_ts >= c_ts:
-            best = max(best, e_ts - c_ts)
+            dur = e_ts - c_ts
+            best = dur if best is None else max(best, dur)
 
-    if raw_output:
-        head = raw_output[:1024]
+    if raw_text:
+        head = raw_text[:1024]
         m_cr = RUNNER_CREATED_AT_RE.search(head)
         m_co = RUNNER_COMPLETED_AT_RE.search(head)
         if m_cr and m_co:
             t_cr = parse_iso8601_epoch(m_cr.group(1))
             t_co = parse_iso8601_epoch(m_co.group(1))
             if t_cr is not None and t_co is not None and t_co >= t_cr:
-                best = max(best, t_co - t_cr)
+                dur = t_co - t_cr
+                best = dur if best is None else max(best, dur)
 
     return best
 
 
+def extract_step_exec_duration_sec(obj: Dict[str, Any], raw_output: str = "") -> float:
+    """Measure single-step execution duration ONLY from explicit start+end timestamps or durationMs."""
+    val = extract_measured_exec_duration_sec(obj, raw_output)
+    return float(val) if val is not None else 0.0
+
+
 def extract_command_sleep_seconds(cmd_line: str) -> float:
-    """Extract explicit sleep durations (`sleep`, `Start-Sleep`, `timeout`) in seconds, capped at 86400s."""
+    """Extract explicit sleep durations (`sleep`, `Start-Sleep`, Windows `timeout`) in seconds, capped at 86400s."""
     if not cmd_line:
         return 0.0
     total = 0.0
@@ -1075,7 +1130,8 @@ def extract_command_sleep_seconds(cmd_line: str) -> float:
             pass
     for m in CMD_WIN_TIMEOUT_RE.finditer(cmd_line):
         try:
-            val = float(m.group(1))
+            raw_num = m.group(1) or m.group(2) or m.group(3)
+            val = float(raw_num) if raw_num is not None else 0.0
             if math.isfinite(val) and val > 0:
                 total += val
         except Exception:
@@ -1380,6 +1436,34 @@ def advance_fence_state(text: str, open_fence: Optional[Tuple[str, int]]) -> Opt
     return state
 
 
+def is_user_queued_system_message(step: Dict[str, Any]) -> bool:
+    if step.get("type") != "SYSTEM_MESSAGE":
+        return False
+    if str(step.get("source") or "").strip().upper() in ("USER_EXPLICIT", "USER_QUEUED", "USER"):
+        return True
+    content = str(step.get("content") or "")
+    matches = list(WAKEUP_MSG_RE.finditer(content))
+    if matches:
+        for m in matches:
+            sender_low = (m.group(2) or "").lower()
+            if sender_low in ("user", "human", "client", "btw", "user-queued", "user_queued") or sender_low.startswith(
+                "user:"
+            ):
+                return True
+        return False
+    if "BROWSER_HOST_FACTS" in content or "Reminder: work efficiently" in content:
+        return False
+    if (
+        "<USER_REQUEST>" in content
+        or "<USER_MESSAGE>" in content
+        or "[User-queued" in content
+        or "Queued user message" in content
+        or bool(USER_BTW_RE.search(content))
+    ):
+        return True
+    return False
+
+
 def extract_wakeup_events(step: Dict[str, Any]) -> List[Dict[str, Any]]:
     if step.get("type") != "SYSTEM_MESSAGE":
         return []
@@ -1390,35 +1474,61 @@ def extract_wakeup_events(step: Dict[str, Any]) -> List[Dict[str, Any]]:
         for m in matches:
             ts_str = m.group(1)
             sender = m.group(2)
+            sender_low = sender.lower()
             raw_body = m.group(3) if m.group(3) is not None else ""
             parsed_ts = parse_iso8601_epoch(ts_str)
             if parsed_ts is None:
                 parsed_ts = extract_step_or_runner_ts(step)
             norm_body = normalize_reply_text(raw_body)
-            if sender == "system" and ("BROWSER_HOST_FACTS" in raw_body or "BROWSER_HOST_FACTS" in content):
+            ev_dict: Dict[str, Any] = {}
+            if sender_low in ("user", "human", "client", "btw", "user-queued", "user_queued") or sender_low.startswith(
+                "user:"
+            ):
+                kind = "user_btw"
+                peer = "user"
+                wid = f"{sender}@{ts_str}:{short_sig(raw_body)[:8]}"
+            elif sender == "system" and ("BROWSER_HOST_FACTS" in raw_body or "BROWSER_HOST_FACTS" in content):
                 kind = "host_facts"
+                peer = "system"
                 wid = f"system@{ts_str}:{short_sig(content)[:8]}"
-            elif "/task-" in sender or sender.startswith(("task-", "cron-", "schedule")):
-                kind = "timer"
-                wid = f"{sender}@{ts_str}"
             else:
-                kind = "agent"
-                wid = f"{sender}@{ts_str}"
-            events.append(
+                m_bgf = BG_TASK_FINISH_RE.search(raw_body)
+                if m_bgf is not None:
+                    kind = "bg_task"
+                    bg_tid = m_bgf.group(1)
+                    peer = re.sub(r"(?:^|/)task-\d+$", "/task", sender)
+                    scrubbed_bg = scrub_runner_headers(raw_body)
+                    norm_body = normalize_reply_text(scrubbed_bg)
+                    wid = f"{sender}@{ts_str}:{short_sig(bg_tid)[:8]}"
+                    ev_dict["bg_task_id"] = bg_tid
+                    ev_dict["bg_errored"] = is_tool_output_error(raw_body)
+                    ev_dict["bg_out_sig"] = f"h:{short_sig(scrubbed_bg)}" if scrubbed_bg else "empty"
+                elif "/task-" in sender or sender.startswith(("task-", "cron-", "schedule")):
+                    kind = "timer"
+                    peer = sender
+                    wid = f"{sender}@{ts_str}"
+                else:
+                    kind = "agent"
+                    peer = sender
+                    wid = f"{sender}@{ts_str}"
+            ev_dict.update(
                 {
                     "id": wid,
                     "kind": kind,
                     "sender": sender,
+                    "peer": peer,
                     "ts": parsed_ts,
                     "body": norm_body,
                 }
             )
+            events.append(ev_dict)
     elif "BROWSER_HOST_FACTS" in content:
         events.append(
             {
                 "id": f"browser_facts:{step.get('step_index', 0)}:{short_sig(content)[:8]}",
                 "kind": "host_facts",
                 "sender": "system",
+                "peer": "system",
                 "ts": extract_step_or_runner_ts(step),
                 "body": normalize_reply_text(content),
             }
@@ -1430,13 +1540,54 @@ def extract_wakeup_ids(step: Dict[str, Any]) -> List[str]:
     return [str(ev["id"]) for ev in extract_wakeup_events(step)]
 
 
+def _extract_bounded_progress_tokens(text: str) -> List[Tuple[str, float, float]]:
+    if not text:
+        return []
+    tokens: List[Tuple[str, float, float]] = []
+    for m in BOUNDED_FRAC_RE.finditer(text):
+        try:
+            num = int(m.group(1))
+            denom = int(m.group(2))
+            if 2 <= denom <= 10000 and 0 <= num <= denom:
+                tok = ("frac", float(num), float(denom))
+                if tok not in tokens:
+                    tokens.append(tok)
+        except Exception:
+            pass
+    for m in BOUNDED_ZH_FRAC_RE.finditer(text):
+        try:
+            num = int(m.group(1))
+            denom = int(m.group(2))
+            if 2 <= denom <= 10000 and 0 <= num <= denom:
+                tok = ("frac", float(num), float(denom))
+                if tok not in tokens:
+                    tokens.append(tok)
+        except Exception:
+            pass
+    for m in BOUNDED_PCT_RE.finditer(text):
+        try:
+            pct = float(m.group(1))
+            if math.isfinite(pct) and 0.0 <= pct <= 100.0:
+                tok = ("pct", round(pct, 4), 100.0)
+                if tok not in tokens:
+                    tokens.append(tok)
+        except Exception:
+            pass
+    return tokens
+
+
 def fuzzy_wakeup_match(a: str, b: str, is_txt: bool, sim_thresh: float = 0.78) -> bool:
     if not is_txt:
         return (a == b) and bool(a)
+    bp_a = _extract_bounded_progress_tokens(a)
+    bp_b = _extract_bounded_progress_tokens(b)
+    if (bp_a or bp_b) and bp_a != bp_b:
+        return False
     min_l = 10 if (has_cjk(a) or has_cjk(b)) else 24
     if len(a) < min_l or len(b) < min_l:
         return a == b
-    return text_similarity(a, b) >= sim_thresh
+    eff_thresh = max(sim_thresh, 0.85)
+    return text_similarity(a, b) >= eff_thresh
 
 
 def classify_tool_call(tc: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
@@ -1499,6 +1650,7 @@ def new_detector_state(seen_wakeups: Optional[List[str]] = None) -> Dict[str, An
         "last_written_ver_by_path": {},
         "last_disk_digest_by_path": {},
         "seen_read_slices": [],
+        "bg_tasks": {},
         "posttool_outcomes": {},
         "unconsumed_posttool_events": [],
         "seen_wakeup_ids": list(seen_wakeups[-256:]) if seen_wakeups else [],
@@ -1512,8 +1664,22 @@ def new_detector_state(seen_wakeups: Optional[List[str]] = None) -> Dict[str, An
         "last_wakeup_body": "",
         "last_observe_alert_at": 0.0,
         "last_observe_alert_sig": "",
+        "last_observed_rule": "",
+        "last_observed_count": 0,
+        "last_observed_detail": "",
+        "last_observed_at": 0.0,
+        "total_observed": 0,
         "pending_planner": None,
     }
+
+
+def _preserve_observe_history(src_det: Dict[str, Any], dst_det: Dict[str, Any]) -> None:
+    dst_det["last_observe_alert_at"] = float(src_det.get("last_observe_alert_at") or 0.0)
+    dst_det["last_observed_rule"] = str(src_det.get("last_observed_rule") or "")
+    dst_det["last_observed_count"] = int(src_det.get("last_observed_count") or 0)
+    dst_det["last_observed_detail"] = str(src_det.get("last_observed_detail") or "")
+    dst_det["last_observed_at"] = float(src_det.get("last_observed_at") or 0.0)
+    dst_det["total_observed"] = int(src_det.get("total_observed") or 0)
 
 
 def _unpack_stag_item(item: Any) -> Tuple[str, float, bool]:
@@ -1544,11 +1710,52 @@ def load_detector_state(raw_json: str) -> Dict[str, Any]:
                     base[k] = parsed[k]
                 elif k in ("running_fence", "pending_planner") and k in parsed:
                     base[k] = parsed[k]
-            for ts_key in ("last_wakeup_ts", "last_timer_wakeup_ts", "last_step_ts", "last_observe_alert_at"):
+            for ts_key in (
+                "last_wakeup_ts",
+                "last_timer_wakeup_ts",
+                "last_step_ts",
+                "last_observe_alert_at",
+                "last_observed_at",
+            ):
                 if ts_key in parsed and isinstance(parsed[ts_key], (int, float)) and not isinstance(parsed[ts_key], bool):
                     f_ts = float(parsed[ts_key])
                     if math.isfinite(f_ts):
                         base[ts_key] = f_ts
+            for int_key in ("last_observed_count", "total_observed"):
+                if int_key in parsed and isinstance(parsed[int_key], (int, float)) and not isinstance(parsed[int_key], bool):
+                    if math.isfinite(float(parsed[int_key])):
+                        base[int_key] = max(0, int(parsed[int_key]))
+            bg_raw = base.get("bg_tasks")
+            if isinstance(bg_raw, dict):
+                norm_bg: Dict[str, Dict[str, Any]] = {}
+                for bk, bv in list(bg_raw.items())[-32:]:
+                    if isinstance(bv, dict) and bv.get("sig"):
+                        raw_sp = bv.get("spawn_ts")
+                        sp_ts = (
+                            float(raw_sp)
+                            if isinstance(raw_sp, (int, float))
+                            and not isinstance(raw_sp, bool)
+                            and math.isfinite(float(raw_sp))
+                            else None
+                        )
+                        raw_cs = bv.get("cmd_sleep_sec", 0.0)
+                        cs_val = (
+                            float(raw_cs)
+                            if isinstance(raw_cs, (int, float))
+                            and not isinstance(raw_cs, bool)
+                            and math.isfinite(float(raw_cs))
+                            else 0.0
+                        )
+                        norm_bg[str(bk)] = {
+                            "sig": str(bv.get("sig") or ""),
+                            "cat": str(bv.get("cat") or "COMMAND"),
+                            "tname": str(bv.get("tname") or "run_command"),
+                            "spawn_ts": sp_ts,
+                            "cmd_sleep_sec": max(0.0, cs_val),
+                        }
+                base["bg_tasks"] = norm_bg
+            else:
+                base["bg_tasks"] = {}
             if not isinstance(base.get("trailing_empty_summary"), dict):
                 base["trailing_empty_summary"] = new_empty_summary()
             else:
@@ -1720,11 +1927,13 @@ def _commit_planner_record(
     sim_win_cap = max(16, max_similar + 4)
     pp_win_cap = max(16, 2 * max_similar + 4)
     wakeup_win_cap = max(16, int(cfg.get("max_wakeup_loop_repeats", 6)) + 6)
+    max_wait_calls_cfg = int(cfg.get("max_wait_calls", 90))
     stag_cap = max(
         1500,
         int(cfg.get("max_identical_command_calls", 15)) + 8,
         int(cfg.get("max_identical_tool_calls", 5)) + 8,
-        3 * int(cfg.get("max_tool_cycle_repeats", 4)) + 8,
+        max_wait_calls_cfg + 8,
+        3 * max(int(cfg.get("max_tool_cycle_repeats", 4)), max_wait_calls_cfg) + 8,
     )
 
     pt_map: Dict[str, Any] = det.get("posttool_outcomes") or {}
@@ -1852,8 +2061,41 @@ def _commit_planner_record(
         if not has_res:
             continue
 
-        # On an agent/timer wakeup turn, `send_message` is peer communication tracked by `wakeup_turn_window`
-        if had_wakeup and w_kind in ("agent", "timer") and tname == "send_message":
+        # On an agent/timer/bg_task wakeup turn, `send_message` is peer communication tracked by `wakeup_turn_window`
+        if had_wakeup and w_kind in ("agent", "timer", "bg_task") and tname == "send_message":
+            continue
+
+        call_ts = (
+            gen_item.get("ts")
+            if (gen_item is not None and gen_item.get("ts") is not None)
+            else (pt_entry.get("ts") if pt_entry is not None else None)
+        )
+
+        bg_tid = str(
+            (gen_item.get("bg_task_id") if gen_item is not None else "")
+            or (pt_entry.get("bg_task_id") if pt_entry is not None else "")
+            or ""
+        )
+        if cat == "COMMAND" and bg_tid:
+            args_bg_cmd = unwrap_args_dict(raw_tc.get("args"))
+            bg_cmd_str = unwrap_str_arg(
+                args_bg_cmd, "CommandLine", "command", "Command", "cmd", "Cmd", "command_line", "script", "Script"
+            )
+            bg_cmd_sleep = extract_command_sleep_seconds(bg_cmd_str)
+            bg_map = det.setdefault("bg_tasks", {})
+            if any(isinstance(entry, dict) and entry.get("sig") == sig for entry in bg_map.values()):
+                turn_stagnant_sigs.append(sig)
+                turn_stagnant_items.append([sig, 0.0, False])
+            bg_map[bg_tid] = {
+                "sig": sig,
+                "cat": cat,
+                "tname": tname,
+                "spawn_ts": call_ts,
+                "cmd_sleep_sec": bg_cmd_sleep,
+            }
+            if len(bg_map) > 32:
+                for old_bg_k in list(bg_map.keys())[:-32]:
+                    bg_map.pop(old_bg_k, None)
             continue
 
         errored = bool(pt_entry["errored"]) if pt_entry is not None else bool(gen_item["errored"])  # type: ignore[index]
@@ -1865,11 +2107,6 @@ def _commit_planner_record(
         else:
             out_sig = None
 
-        call_ts = (
-            gen_item.get("ts")
-            if (gen_item is not None and gen_item.get("ts") is not None)
-            else (pt_entry.get("ts") if pt_entry is not None else None)
-        )
         disk_changed_override = pt_entry.get("disk_changed") if pt_entry is not None else None
 
         if cat == "MUTATING":
@@ -1903,6 +2140,17 @@ def _commit_planner_record(
                 float(gen_item.get("exec_dur_sec") or 0.0) if gen_item is not None else 0.0,
                 float(pt_entry.get("exec_dur_sec") or 0.0) if pt_entry is not None else 0.0,
             )
+            gen_meas = gen_item.get("measured_exec_dur_sec") if gen_item is not None else None
+            pt_meas = pt_entry.get("measured_exec_dur_sec") if pt_entry is not None else None
+            if gen_meas is not None and pt_meas is not None:
+                measured_dur: Optional[float] = max(float(gen_meas), float(pt_meas))
+            elif gen_meas is not None:
+                measured_dur = float(gen_meas)
+            elif pt_meas is not None:
+                measured_dur = float(pt_meas)
+            else:
+                measured_dur = None
+
             if cat == "COMMAND":
                 args_cmd = unwrap_args_dict(raw_tc.get("args"))
                 cmd_str = unwrap_str_arg(
@@ -1912,6 +2160,8 @@ def _commit_planner_record(
                     extract_command_sleep_seconds(cmd_str),
                     float(pt_entry.get("cmd_sleep_sec") or 0.0) if pt_entry is not None else 0.0,
                 )
+                if measured_dur is not None:
+                    cmd_sleep_sec = min(cmd_sleep_sec, float(measured_dur) + 2.0)
             else:
                 cmd_sleep_sec = 0.0
 
@@ -1938,27 +2188,28 @@ def _commit_planner_record(
     elif turn_stagnant_items:
         det["stagnant_tool_seq"] = (det["stagnant_tool_seq"] + turn_stagnant_items)[-stag_cap:]
 
-    # Track wakeup-driven ping-pong (`wakeup_turn_window`) when consuming an `agent` or `timer` wakeup
-    if had_wakeup and w_meta is not None and w_kind in ("agent", "timer"):
+    # Track wakeup-driven ping-pong (`wakeup_turn_window`) when consuming an `agent`, `timer`, or `bg_task` wakeup
+    if had_wakeup and w_meta is not None and w_kind in ("agent", "timer", "bg_task"):
         w_win: List[Dict[str, Any]] = det.setdefault("wakeup_turn_window", [])
-        if send_msg_entries and not tool_made_progress:
-            out_peer = send_msg_entries[0][0] or str(w_meta.get("sender") or "")
-            out_text = "\n".join(m_txt for _, m_txt in send_msg_entries)
-            is_text = True
-            should_push_w = True
-        elif substantive_count == 0:
-            out_peer = str(w_meta.get("sender") or "")
-            out_text = normalize_reply_text(content)
-            is_text = True
-            should_push_w = True
-        elif tool_made_progress:
+        peer_id = str(w_meta.get("peer") or w_meta.get("sender") or "")
+        if bool(w_meta.get("bg_made_progress", False)) or tool_made_progress:
             det["wakeup_turn_window"] = []
             out_peer = ""
             out_text = ""
             is_text = False
             should_push_w = False
+        elif send_msg_entries:
+            out_peer = send_msg_entries[0][0] or peer_id
+            out_text = "\n".join(m_txt for _, m_txt in send_msg_entries)
+            is_text = True
+            should_push_w = True
+        elif substantive_count == 0:
+            out_peer = peer_id
+            out_text = normalize_reply_text(content)
+            is_text = True
+            should_push_w = True
         else:
-            out_peer = str(w_meta.get("sender") or "")
+            out_peer = peer_id
             out_text = ",".join(turn_stagnant_sigs) if turn_stagnant_sigs else ",".join(turn_called_sigs)
             is_text = False
             should_push_w = True
@@ -2078,12 +2329,16 @@ def _commit_planner_record(
 def summarize_generic_step(st: Dict[str, Any]) -> Dict[str, Any]:
     raw_content = str(st.get("content") or "")
     scrubbed = scrub_runner_headers(raw_content)
+    meas_dur = extract_measured_exec_duration_sec(st, raw_content)
+    m_bg = RUNNER_BG_SPAWN_RE.search(raw_content)
     return {
         "sig": f"h:{short_sig(scrubbed)}" if scrubbed else "empty",
         "has_text": bool(scrubbed),
         "errored": is_tool_output_error(raw_content),
         "ts": extract_step_or_runner_ts(st, raw_content),
-        "exec_dur_sec": extract_step_exec_duration_sec(st, raw_content),
+        "exec_dur_sec": float(meas_dur) if meas_dur is not None else 0.0,
+        "measured_exec_dur_sec": meas_dur,
+        "bg_task_id": m_bg.group(1) if m_bg else "",
     }
 
 
@@ -2115,6 +2370,7 @@ def ingest_step_into_detector(
             info["user_cjk"] = has_cjk(txt)
         kept_wakeups = list(det.get("seen_wakeup_ids") or [])
         fresh = new_detector_state(seen_wakeups=kept_wakeups)
+        _preserve_observe_history(det, fresh)
         step_ts_u = extract_step_or_runner_ts(st)
         if step_ts_u is not None:
             fresh["last_step_ts"] = float(step_ts_u)
@@ -2129,6 +2385,24 @@ def ingest_step_into_detector(
             )
             det["pending_planner"] = None
         w_events = extract_wakeup_events(st)
+        if is_user_queued_system_message(st) or any(ev.get("kind") == "user_btw" for ev in w_events):
+            info["saw_user_or_checkpoint"] = True
+            txt = str(st.get("content") or "")
+            info["user_cjk"] = has_cjk(txt)
+            kept_w = list(det.get("seen_wakeup_ids") or [])
+            for ev_u in w_events:
+                uid_w = str(ev_u.get("id") or "")
+                if uid_w and uid_w not in kept_w:
+                    kept_w.append(uid_w)
+            fresh_u = new_detector_state(seen_wakeups=kept_w[-256:])
+            _preserve_observe_history(det, fresh_u)
+            step_ts_b = extract_step_or_runner_ts(st, txt)
+            if step_ts_b is not None:
+                fresh_u["last_step_ts"] = float(step_ts_b)
+            det.clear()
+            det.update(fresh_u)
+            return info
+
         seen_set = set(det.get("seen_wakeup_ids") or [])
         new_events = [ev for ev in w_events if ev["id"] not in seen_set]
         if new_events:
@@ -2138,6 +2412,14 @@ def ingest_step_into_detector(
             det["seen_wakeup_ids"] = ((det.get("seen_wakeup_ids") or []) + new_wids)[-256:]
             det["pending_wakeup_credits"] = int(det.get("pending_wakeup_credits", 0)) + len(new_events)
             pw_queue: List[Dict[str, Any]] = det.setdefault("pending_wakeups", [])
+            max_wc_bg = int(cfg.get("max_wait_calls", 90))
+            stag_cap_bg = max(
+                1500,
+                int(cfg.get("max_identical_command_calls", 15)) + 8,
+                int(cfg.get("max_identical_tool_calls", 5)) + 8,
+                max_wc_bg + 8,
+                3 * max(int(cfg.get("max_tool_cycle_repeats", 4)), max_wc_bg) + 8,
+            )
             for ev in new_events:
                 ev_ts = ev.get("ts")
                 ev_kind = str(ev.get("kind") or "agent")
@@ -2147,13 +2429,10 @@ def ingest_step_into_detector(
                         ref_ts = det.get("last_wakeup_ts")
                     if ref_ts is None:
                         ref_ts = det.get("last_step_ts")
-                else:
-                    ref_ts = det.get("last_wakeup_ts")
-                    if ref_ts is None:
-                        ref_ts = det.get("last_step_ts")
-
-                if ev_ts is not None and ref_ts is not None and float(ev_ts) >= float(ref_ts):
-                    interval_sec = float(ev_ts) - float(ref_ts)
+                    if ev_ts is not None and ref_ts is not None and float(ev_ts) >= float(ref_ts):
+                        interval_sec = float(ev_ts) - float(ref_ts)
+                    else:
+                        interval_sec = -1.0
                 else:
                     interval_sec = -1.0
 
@@ -2163,15 +2442,61 @@ def ingest_step_into_detector(
                     if ev_kind == "timer":
                         det["last_timer_wakeup_ts"] = float(ev_ts)
 
-                det["last_wakeup_sender"] = str(ev.get("sender") or "")
+                bg_made_prog = False
+                if ev_kind == "bg_task":
+                    bg_tid_ev = str(ev.get("bg_task_id") or "")
+                    bg_map_det = det.get("bg_tasks")
+                    bg_rec = bg_map_det.pop(bg_tid_ev, None) if isinstance(bg_map_det, dict) else None
+                    if isinstance(bg_rec, dict):
+                        sp_ts = bg_rec.get("spawn_ts")
+                        bg_meas_dur: Optional[float] = (
+                            (float(ev_ts) - float(sp_ts))
+                            if (ev_ts is not None and sp_ts is not None and float(ev_ts) >= float(sp_ts))
+                            else None
+                        )
+                        prog, stag = _record_tool_execution_in_detector(
+                            det=det,
+                            cat=str(bg_rec.get("cat") or "COMMAND"),
+                            tname=str(bg_rec.get("tname") or "run_command"),
+                            sig=str(bg_rec.get("sig") or ""),
+                            mutating_norm_key="",
+                            has_result=True,
+                            errored=bool(ev.get("bg_errored", False)),
+                            out_sig=str(ev.get("bg_out_sig") or "empty"),
+                            call_ts=ev_ts,
+                            disk_changed_override=None,
+                            step_idx=sidx,
+                        )
+                        if prog:
+                            bg_made_prog = True
+                            record_verified_progress(det)
+                        elif stag:
+                            eff_dur = bg_meas_dur if bg_meas_dur is not None else 0.0
+                            eff_sleep = float(bg_rec.get("cmd_sleep_sec") or 0.0)
+                            if bg_meas_dur is not None:
+                                eff_sleep = min(eff_sleep, bg_meas_dur + 2.0)
+                            is_exp_w = (eff_dur >= 30.0) or (eff_sleep >= 15.0)
+                            w_sec = (
+                                max(eff_dur if eff_dur >= 30.0 else 0.0, eff_sleep if eff_sleep >= 15.0 else 0.0)
+                                if is_exp_w
+                                else 0.0
+                            )
+                            bg_items = [[s_sig, float(w_sec), bool(is_exp_w)] for s_sig in stag]
+                            det["stagnant_tool_seq"] = (det["stagnant_tool_seq"] + bg_items)[-stag_cap_bg:]
+                    ev["bg_made_progress"] = bg_made_prog
+
+                peer_str = str(ev.get("peer") or ev.get("sender") or "")
+                det["last_wakeup_sender"] = peer_str
                 det["last_wakeup_body"] = str(ev.get("body") or "")
                 pw_queue.append(
                     {
                         "kind": ev_kind,
                         "sender": str(ev.get("sender") or ""),
+                        "peer": peer_str,
                         "ts": ev_ts,
                         "body": str(ev.get("body") or ""),
                         "interval_sec": interval_sec,
+                        "bg_made_progress": bg_made_prog,
                     }
                 )
             if len(pw_queue) > 64:
@@ -2194,14 +2519,18 @@ def ingest_step_into_detector(
 
         consumed_wakeup = False
         w_meta: Optional[Dict[str, Any]] = None
-        if int(det.get("pending_wakeup_credits", 0)) > 0:
-            det["pending_wakeup_credits"] = int(det["pending_wakeup_credits"]) - 1
+        pw_q_raw = det.get("pending_wakeups")
+        pw_q = [x for x in pw_q_raw if isinstance(x, dict)] if isinstance(pw_q_raw, list) else []
+        if int(det.get("pending_wakeup_credits", 0)) > 0 or pw_q:
             consumed_wakeup = True
-            pw_q = det.get("pending_wakeups")
-            if isinstance(pw_q, list) and pw_q:
-                popped_w = pw_q.pop(0)
-                if isinstance(popped_w, dict):
-                    w_meta = popped_w
+            det["pending_wakeup_credits"] = 0
+            det["pending_wakeups"] = []
+            if pw_q:
+                non_hf = [x for x in pw_q if str(x.get("kind") or "") != "host_facts"]
+                chosen = dict(non_hf[-1]) if non_hf else dict(pw_q[-1])
+                if any(bool(x.get("bg_made_progress", False)) for x in pw_q):
+                    chosen["bg_made_progress"] = True
+                w_meta = chosen
 
         fr = str(st.get("finish_reason") or st.get("finishReason") or st.get("stop_reason") or "")
         prec = {
@@ -2263,20 +2592,42 @@ def evaluate_detector_state(
     max_ident_tools = int(cfg.get("max_identical_tool_calls", 5))
     max_cycle_reps = int(cfg.get("max_tool_cycle_repeats", 4))
     max_wait_sec = float(cfg.get("max_wait_seconds", 5400))
+    max_wait_calls = int(cfg.get("max_wait_calls", 90))
     max_w_reps = int(cfg.get("max_wakeup_loop_repeats", 6))
-    stag_cap = max(1500, max_cmd_ident + 8, max_ident_tools + 8, 3 * max_cycle_reps + 8)
+    stag_cap = max(
+        1500,
+        max_cmd_ident + 8,
+        max_ident_tools + 8,
+        max_wait_calls + 8,
+        3 * max(max_cycle_reps, max_wait_calls) + 8,
+    )
 
     if include_unconsumed_posttool and eval_det.get("unconsumed_posttool_events"):
         events = list(eval_det["unconsumed_posttool_events"])
         eval_det["unconsumed_posttool_events"] = []
         for ev in events:
+            ev_cat = str(ev.get("cat") or "OTHER")
+            ev_sig = str(ev.get("sig") or "")
+            ev_bg_tid = str(ev.get("bg_task_id") or "")
+            if ev_cat == "COMMAND" and ev_bg_tid:
+                bg_map_ev = eval_det.setdefault("bg_tasks", {})
+                if any(isinstance(entry, dict) and entry.get("sig") == ev_sig for entry in bg_map_ev.values()):
+                    eval_det["stagnant_tool_seq"] = (eval_det["stagnant_tool_seq"] + [[ev_sig, 0.0, False]])[-stag_cap:]
+                bg_map_ev[ev_bg_tid] = {
+                    "sig": ev_sig,
+                    "cat": ev_cat,
+                    "tname": str(ev.get("tname") or "run_command"),
+                    "spawn_ts": ev.get("ts"),
+                    "cmd_sleep_sec": float(ev.get("cmd_sleep_sec") or 0.0),
+                }
+                continue
             raw_ev_sig = ev.get("out_sig")
             ev_out_sig: Optional[str] = str(raw_ev_sig) if isinstance(raw_ev_sig, str) and raw_ev_sig else None
             prog, stag = _record_tool_execution_in_detector(
                 det=eval_det,
-                cat=str(ev.get("cat") or "OTHER"),
+                cat=ev_cat,
                 tname=str(ev.get("tname") or "tool"),
-                sig=str(ev.get("sig") or ""),
+                sig=ev_sig,
                 mutating_norm_key=str(ev.get("norm_key") or ""),
                 has_result=True,
                 errored=bool(ev.get("errored", False)),
@@ -2418,12 +2769,12 @@ def evaluate_detector_state(
 
         ident_limit = max_cmd_ident if tail_tool in COMMAND_TOOLS else max_ident_tools
         if wait_calls > 0 and (wait_calls * 2 >= streak) and fast_non_wait_calls < ident_limit:
-            if total_wait_sec >= max_wait_sec:
+            if streak >= 3 and (total_wait_sec >= max_wait_sec or streak >= max_wait_calls):
                 ident_cand = {
                     "tripped": True,
                     "rule": "identical_tool_spin",
                     "count": streak,
-                    "detail": f"explicit wait loop '{tail_tool}' exceeded {int(total_wait_sec)}s wait budget ({streak}x)",
+                    "detail": f"explicit wait loop '{tail_tool}' exceeded wait budget ({int(total_wait_sec)}s across {streak}x)",
                 }
         elif streak >= ident_limit:
             ident_cand = {
@@ -2476,7 +2827,7 @@ def evaluate_detector_state(
                                     for idx in range(full_start - r_len, full_start)
                                 )
                                 break
-                        if total_cycle_wait_sec >= max_wait_sec:
+                        if total_cycle_wait_sec >= max_wait_sec or cycle_count >= max_wait_calls:
                             candidates.append(
                                 {
                                     "tripped": True,
@@ -2484,7 +2835,7 @@ def evaluate_detector_state(
                                     "count": cycle_count,
                                     "detail": (
                                         f"explicit wait {period}-step tool cycle ({cycle_names}) "
-                                        f"exceeded {int(total_cycle_wait_sec)}s wait budget ({cycle_count}x)"
+                                        f"exceeded wait budget ({int(total_cycle_wait_sec)}s across {cycle_count}x)"
                                     ),
                                 }
                             )
@@ -2536,7 +2887,7 @@ def inspect_transcript_for_loops(
     cursor_step_idx: int = -1,
     progress_anchor_step_idx: int = -1,
 ) -> Dict[str, Any]:
-    """Pure batch evaluator over `steps` using the exact v1.3.3 incremental detector engine."""
+    """Pure batch evaluator over `steps` using the exact v1.3.4 incremental detector engine."""
     anchor_step_idx = max(cursor_step_idx, progress_anchor_step_idx)
     latest_step_idx = -1
     user_cjk = False
@@ -2555,6 +2906,11 @@ def inspect_transcript_for_loops(
         elif stype == "CHECKPOINT":
             if sidx > anchor_step_idx:
                 anchor_step_idx = sidx
+        elif stype == "SYSTEM_MESSAGE":
+            if is_user_queued_system_message(st) or any(ev.get("kind") == "user_btw" for ev in extract_wakeup_events(st)):
+                if sidx > anchor_step_idx:
+                    anchor_step_idx = sidx
+                user_cjk = has_cjk(str(st.get("content") or ""))
 
     det = new_detector_state()
     for st in steps:
@@ -3030,8 +3386,25 @@ def run_deliver_alert_worker(target_trip_id: str = "") -> int:
         anon_session = short_sig(conv_id)[:8]
         summary = detail if include_details else f"rule={rule}, count={count}"
 
-        title = "Loop Guard AGY"
-        body = f"[{anon_session}] {detail}" if (include_details and detail) else f"[{anon_session}] Stopped {rule} (count={count})"
+        is_obs = tid.startswith("obs_")
+        if is_obs:
+            title = "Loop Guard AGY (Observe)"
+            body = (
+                f"[{anon_session}] Observed {rule} (not stopped): {detail}"
+                if (include_details and detail)
+                else f"[{anon_session}] Observed {rule} (not stopped, count={count})"
+            )
+            ev_name = "loop_guard_observed"
+            act_name = "observe"
+        else:
+            title = "Loop Guard AGY"
+            body = (
+                f"[{anon_session}] {detail}"
+                if (include_details and detail)
+                else f"[{anon_session}] Stopped {rule} (count={count})"
+            )
+            ev_name = "loop_guard_tripped"
+            act_name = "terminate"
 
         if ch == "bark":
             target_url = bark_url
@@ -3040,7 +3413,8 @@ def run_deliver_alert_worker(target_trip_id: str = "") -> int:
             target_url = webhook_url
             payload_bytes = json.dumps(
                 {
-                    "event": "loop_guard_tripped",
+                    "event": ev_name,
+                    "action": act_name,
                     "tripId": tid,
                     "sessionHash": anon_session,
                     "rule": rule,
@@ -3127,7 +3501,7 @@ def _reset_session_for_unlock(
     fresh_det["last_step_ts"] = det.get("last_step_ts")
     fresh_det["last_wakeup_sender"] = str(det.get("last_wakeup_sender") or "")
     fresh_det["last_wakeup_body"] = str(det.get("last_wakeup_body") or "")
-    fresh_det["last_observe_alert_at"] = float(det.get("last_observe_alert_at") or 0.0)
+    _preserve_observe_history(det, fresh_det)
     det.clear()
     det.update(fresh_det)
 
@@ -3222,6 +3596,8 @@ def _maybe_enqueue_alerts(
     is_observe: bool = False,
     det: Optional[Dict[str, Any]] = None,
 ) -> str:
+    if is_observe and not bool(cfg.get("alert_on_observe", False)):
+        return ""
     bark_u = str(cfg.get("bark_url") or "").strip()
     hook_u = str(cfg.get("webhook_url") or "").strip()
     if not bark_u and not hook_u:
@@ -3466,13 +3842,18 @@ def handle_posttooluse_locked(
     scrubbed_out = scrub_runner_headers(raw_out) if has_out else ""
     out_sig: Optional[str] = (f"h:{short_sig(scrubbed_out)}" if scrubbed_out else "empty") if has_out else None
     errored = bool(err_str) or (is_tool_output_error(raw_out) if has_out else False)
-    exec_dur_sec = extract_step_exec_duration_sec(hook_in, raw_out if has_out else "")
+    meas_dur = extract_measured_exec_duration_sec(hook_in, raw_out if has_out else "")
+    exec_dur_sec = float(meas_dur) if meas_dur is not None else 0.0
+    m_bg_pt = RUNNER_BG_SPAWN_RE.search(raw_out) if has_out else None
+    bg_tid_pt = m_bg_pt.group(1) if m_bg_pt else ""
     if cat == "COMMAND":
         args_cmd_pt = unwrap_args_dict(tool_call.get("args"))
         cmd_s_pt = unwrap_str_arg(
             args_cmd_pt, "CommandLine", "command", "Command", "cmd", "Cmd", "command_line", "script", "Script"
         )
         cmd_sleep_sec = extract_command_sleep_seconds(cmd_s_pt)
+        if meas_dur is not None and not bg_tid_pt:
+            cmd_sleep_sec = min(cmd_sleep_sec, float(meas_dur) + 2.0)
     else:
         cmd_sleep_sec = 0.0
     now = time.time()
@@ -3533,6 +3914,8 @@ def handle_posttooluse_locked(
         "out_sig": out_sig,
         "ts": now,
         "exec_dur_sec": exec_dur_sec,
+        "measured_exec_dur_sec": (None if bg_tid_pt else meas_dur),
+        "bg_task_id": bg_tid_pt,
         "cmd_sleep_sec": cmd_sleep_sec,
         "disk_changed": disk_changed,
     }
@@ -3816,7 +4199,21 @@ def run_hook_mode(explicit_event: str = "") -> int:
             sess["canonical_transcript_path"] = transcript_path
             all_steps = [r[2] for r in inc_records]
             rew_latest = max((int(s.get("step_index", -1)) for s in all_steps), default=-1)
-            rew_user = max((int(s.get("step_index", -1)) for s in all_steps if s.get("type") == "USER_INPUT"), default=-1)
+            rew_user = max(
+                (
+                    int(s.get("step_index", -1))
+                    for s in all_steps
+                    if s.get("type") == "USER_INPUT"
+                    or (
+                        s.get("type") == "SYSTEM_MESSAGE"
+                        and (
+                            is_user_queued_system_message(s)
+                            or any(ev.get("kind") == "user_btw" for ev in extract_wakeup_events(s))
+                        )
+                    )
+                ),
+                default=-1,
+            )
             rew_chk = max((int(s.get("step_index", -1)) for s in all_steps if s.get("type") == "CHECKPOINT"), default=-1)
             seen_w: List[str] = []
             last_rew_u_content = ""
@@ -3926,7 +4323,7 @@ def run_hook_mode(explicit_event: str = "") -> int:
                     if t_rule == "wakeup_loop":
                         blocked_wakeup_unlock = True
                     elif new_w_list and bool(t_sender) and all(
-                        str(ev.get("sender") or "") == t_sender
+                        str(ev.get("peer") or ev.get("sender") or "") == t_sender
                         and fuzzy_wakeup_match(str(ev.get("body") or ""), t_body, True, sim_thresh_hook)
                         for ev in new_w_list
                     ):
@@ -4199,7 +4596,17 @@ def run_hook_mode(explicit_event: str = "") -> int:
                                         "pending_read_count": 0,
                                     }
                                 )
-                            obs_trip_id = uuid.uuid4().hex[:16]
+                            obs_sig_cur = f"{rule}:{short_sig(detail)[:8]}"
+                            if obs_sig_cur != str(det.get("last_observe_alert_sig") or "") and (
+                                rule != str(det.get("last_observed_rule") or "")
+                                or count != int(det.get("last_observed_count") or 0)
+                            ):
+                                det["total_observed"] = int(det.get("total_observed") or 0) + 1
+                            det["last_observed_rule"] = rule
+                            det["last_observed_count"] = count
+                            det["last_observed_detail"] = detail
+                            det["last_observed_at"] = now
+                            obs_trip_id = f"obs_{uuid.uuid4().hex[:16]}"
                             outbox_trip_id = _maybe_enqueue_alerts(
                                 conn,
                                 sess,
@@ -4461,7 +4868,84 @@ def run_selftest() -> int:
     r_fluke = evaluate_detector_state(det_fluke, cfg, enforced_rules=VALID_RULES)
     assert r_fluke["tripped"] and r_fluke["rule"] == "identical_tool_spin" and r_fluke["count"] == 5, f"Self-test 9b failed: {r_fluke}"
 
-    print("Loop Guard AGY v1.3.3 self-test PASSED.")
+    # 10. v1.3.4 Linux vs Windows timeout, single-wait streak guard, truncated step scrubbing, bounded progress & bg_task wakeup_loop
+    assert extract_command_sleep_seconds("timeout 20 failing_cmd") == 0.0, "Self-test 10a1 failed"
+    assert extract_command_sleep_seconds("timeout 20 ./run.sh") == 0.0, "Self-test 10a2 failed"
+    assert extract_command_sleep_seconds("timeout -k 5 20 cmd") == 0.0, "Self-test 10a3 failed"
+    assert extract_command_sleep_seconds("/usr/bin/timeout 20") == 0.0, "Self-test 10a4 failed"
+    assert extract_command_sleep_seconds("timeout /t 20 /nobreak") == 20.0, "Self-test 10a5 failed"
+    assert extract_command_sleep_seconds("timeout 20 /nobreak") == 20.0, "Self-test 10a6 failed"
+    assert extract_command_sleep_seconds("timeout 20 && echo ok") == 20.0, "Self-test 10a7 failed"
+
+    det_single_wait = new_detector_state()
+    det_single_wait["stagnant_tool_seq"] = [["run_command:deadbeef", 6000.0, True]]
+    assert not evaluate_detector_state(det_single_wait, cfg, enforced_rules=VALID_RULES)["tripped"], "Self-test 10b failed"
+
+    det_three_wait = new_detector_state()
+    det_three_wait["stagnant_tool_seq"] = [["run_command:deadbeef", 2000.0, True]] * 3
+    r_3w = evaluate_detector_state(det_three_wait, cfg, enforced_rules=VALID_RULES)
+    assert r_3w["tripped"] and r_3w["rule"] == "identical_tool_spin" and r_3w["count"] == 3, f"Self-test 10c failed: {r_3w}"
+
+    sc_a = scrub_runner_headers("Output truncated: /tmp/brain/conv-01/.system_generated/steps/12/output.txt")
+    sc_b = scrub_runner_headers("Output truncated: /tmp/brain/conv-01/.system_generated/steps/45/output.txt")
+    assert sc_a == sc_b and "<truncated_step_output>" in sc_a, f"Self-test 10d failed: {sc_a}"
+
+    s_bp: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Run shard workers"}]
+    for idx in range(1, 7):
+        s_bp.append(
+            {
+                "step_index": idx * 3 - 2,
+                "type": "SYSTEM_MESSAGE",
+                "content": f"[Message] timestamp=2026-01-15T10:00:{idx:02d}Z sender=worker-01 content=Finished module {idx} of 10 cleanly",
+            }
+        )
+        s_bp.append(
+            {
+                "step_index": idx * 3 - 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "send_message", "args": {"Recipient": "worker-01", "Message": f"Proceed to module {idx + 1} of 10"}}],
+            }
+        )
+        s_bp.append({"step_index": idx * 3, "type": "GENERIC", "content": "sent"})
+    assert not inspect_transcript_for_loops(s_bp, cfg)["tripped"], "Self-test 10e false-positived on bounded progress"
+
+    s_bg: List[Dict[str, Any]] = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "Run build in background"},
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "./build.sh"}}]},
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "content": "Tool is running as a background task with task id: c/task-1\nTask logs are available at: /tmp/b/.system_generated/tasks/task-1.log",
+        },
+    ]
+    step_cursor = 3
+    for idx in range(1, 7):
+        s_bg.append(
+            {
+                "step_index": step_cursor,
+                "type": "SYSTEM_MESSAGE",
+                "content": f'[Message] timestamp=2026-01-15T10:0{idx}:00Z sender=c/task-{idx} content=Task id "c/task-{idx}" finished with result:\nCommand exited with code 1.',
+            }
+        )
+        s_bg.append(
+            {
+                "step_index": step_cursor + 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "./build.sh"}}],
+            }
+        )
+        s_bg.append(
+            {
+                "step_index": step_cursor + 2,
+                "type": "GENERIC",
+                "content": f"Tool is running as a background task with task id: c/task-{idx + 1}",
+            }
+        )
+        step_cursor += 3
+    r_bg = inspect_transcript_for_loops(s_bg, cfg)
+    assert r_bg["tripped"] and r_bg["rule"] == "wakeup_loop" and not r_bg["observe_only"], f"Self-test 10f failed: {r_bg}"
+
+    print("Loop Guard AGY v1.3.4 self-test PASSED.")
     return 0
 
 
@@ -4570,24 +5054,34 @@ def run_cli_mode(args: argparse.Namespace) -> int:
     cfg = load_runtime_config()
     conn = open_db()
     try:
-        total_tracked = conn.execute("SELECT COUNT(*) AS c FROM sessions;").fetchone()["c"]
-        tripped_rows = conn.execute(
-            "SELECT * FROM sessions WHERE tripped = 1 OR total_trips > 0 ORDER BY updated_at DESC LIMIT 25;"
-        ).fetchall()
+        all_sess_rows = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC;").fetchall()
     finally:
         conn.close()
+
+    total_tracked = len(all_sess_rows)
+    tripped_rows = [r for r in all_sess_rows if int(r["tripped"]) == 1 or int(r["total_trips"]) > 0][:25]
+    observed_rows: List[Tuple[sqlite3.Row, Dict[str, Any]]] = []
+    for r in all_sess_rows:
+        r_det = load_detector_state(str(r["detector_state_json"] or ""))
+        if str(r_det.get("last_observed_rule") or ""):
+            observed_rows.append((r, r_det))
+            if len(observed_rows) >= 25:
+                break
 
     journal_mode = "WAL" if is_sqlite_wal_safe() else "DELETE (WAL-reset safe fallback)"
     enf_set = parse_enforce_rules(str(cfg.get("enforce_rules", DEFAULT_CONFIG["enforce_rules"])))
     enf_display = ", ".join(r for r in CANONICAL_RULE_ORDER if r in enf_set) if enf_set else "(none)"
     obs_display = ", ".join(r for r in CANONICAL_RULE_ORDER if r not in enf_set) or "(none)"
 
-    print("=== Loop Guard AGY v1.3.3 Status ===")
+    print("=== Loop Guard AGY v1.3.4 Status ===")
     if cfg.get("_config_error"):
         print(f"Config status                  : ERROR ({cfg['_config_error']}) — fail-open dry_run active")
     print(f"Enabled                        : {cfg.get('enabled', True)} (dry_run={cfg.get('dry_run', False)})")
     print(f"Enforced rules (hard stop)     : {enf_display}")
-    print(f"Observe-and-alert rules        : {obs_display} (cooldown={cfg.get('alert_cooldown_sec')}s)")
+    print(
+        f"Observe-and-alert rules        : {obs_display} "
+        f"(alert_on_observe={cfg.get('alert_on_observe', False)}, cooldown={cfg.get('alert_cooldown_sec')}s)"
+    )
     print(f"State directory                : {get_data_dir()}")
     print(f"SQLite engine                  : {sqlite3.sqlite_version} ({journal_mode})")
     print(
@@ -4602,7 +5096,7 @@ def run_cli_mode(args: argparse.Namespace) -> int:
     print(
         f"Stagnant tool / wait limits    : {cfg.get('max_identical_tool_calls')}x non-cmd/overwrite, "
         f"{cfg.get('max_identical_command_calls')}x stagnant cmd, {cfg.get('max_stagnant_poll_calls')}x rapid poll, "
-        f"max_wait={cfg.get('max_wait_seconds')}s, wakeup_repeats={cfg.get('max_wakeup_loop_repeats')}"
+        f"max_wait={cfg.get('max_wait_seconds')}s ({cfg.get('max_wait_calls')}x), wakeup_repeats={cfg.get('max_wakeup_loop_repeats')}"
     )
     print(f"Bark notification URL          : {mask_url(str(cfg.get('bark_url') or ''))}")
     print(f"Webhook notification URL       : {mask_url(str(cfg.get('webhook_url') or ''))}")
@@ -4618,12 +5112,22 @@ def run_cli_mode(args: argparse.Namespace) -> int:
             )
     else:
         print("Stopped sessions               : None")
+    if observed_rows:
+        print("\nObserved sessions:")
+        for st_obs, det_obs in observed_rows:
+            cid_obs = str(st_obs["conversation_id"])
+            tot_obs = int(det_obs.get("total_observed") or 0)
+            last_r_obs = str(det_obs.get("last_observed_rule") or "-")
+            last_c_obs = int(det_obs.get("last_observed_count") or 0)
+            print(f"  - {cid_obs}: OBSERVED | total_observed={tot_obs} | last_rule={last_r_obs} (count={last_c_obs})")
+    else:
+        print("Observed sessions              : None")
     return 0
 
 
 def main() -> int:
     global BOUND_HOOK_EVENT
-    parser = argparse.ArgumentParser(description="Loop Guard AGY v1.3.3 CLI & lifecycle hook")
+    parser = argparse.ArgumentParser(description="Loop Guard AGY v1.3.4 CLI & lifecycle hook")
     parser.add_argument(
         "--hook-event",
         choices=["PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation"],

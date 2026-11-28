@@ -7,7 +7,7 @@ description: >-
   a stopped conversation.
 ---
 
-# Loop Guard AGY (v1.3.3)
+# Loop Guard AGY (v1.3.4)
 
 Locate `loop_guard.py` relative to this skill directory (`../../scripts/loop_guard.py`), whether installed globally (`~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py`) or in a workspace (`.agents/plugins/loop-guard-agy/scripts/loop_guard.py`). Compatible with Python `>= 3.8` standard library (`python3`, `python`, or `py -3`).
 
@@ -16,13 +16,13 @@ All hook executions and CLI commands share a single unified state directory at `
 ## Default Tiered Enforcement (`enforce_rules`)
 
 - **Hard-enforced by default** (`enforce_rules="empty_continuation,verbatim_repeat,readonly_file_loop"`):
-  - `empty_continuation`: Unprompted substantive-tool-free self-continuation.
+  - `empty_continuation`: Unprompted substantive-tool-free self-continuation (coalescing paired `BROWSER_HOST_FACTS` + browser subagent replies into a single continuation credit).
   - `verbatim_repeat`: Consecutive near-identical or alternating `A -> B` substantive-tool-free replies.
   - `readonly_file_loop`: Unchanged file-slice re-reads (`PreToolUse` `deny` at `#3`–`#4`, `PreInvocation` `terminate` at `#5`).
-- **Observe-and-alert by default** (logs `[loop-guard-agy observe]` to `stderr` and triggers optional Bark/Webhook alert once per `alert_cooldown_sec` without terminating; enable hard-blocking via `--set enforce_rules=all`, comma-separated rule names, or runtime env `AGY_LOOP_GUARD_ENFORCE_RULES`):
-  - `identical_tool_spin`: Stagnant identical tool/command/overwrite or rapid poll loops (respecting explicit-wait budget `max_wait_seconds`).
-  - `tool_cycle_spin`: Stagnant 2-step or 3-step tool cycles (respecting explicit-wait budget `max_wait_seconds`).
-  - `wakeup_loop`: Repetitive async `[Message]` ping-pong with a subagent or `< 60s` timer (`>= 60s` scheduled cron/timer checks remain observe-only even under `enforce_rules=all`).
+- **Observe by default** (logs `[loop-guard-agy observe]` to `stderr` and records observation state in `--status` without terminating or sending Bark/Webhook notifications unless `--set alert_on_observe=true` / `AGY_LOOP_GUARD_ALERT_ON_OBSERVE` is opted in, which labels observe notifications `Observed` rather than `Stopped`; enable hard-blocking via `--set enforce_rules=all`, comma-separated rule names, or runtime env `AGY_LOOP_GUARD_ENFORCE_RULES`):
+  - `identical_tool_spin`: Stagnant identical tool/command/overwrite, rapid poll loops, or `>= 3` consecutive unchanging/failing explicit-wait calls exceeding `max_wait_seconds` or `max_wait_calls`.
+  - `tool_cycle_spin`: Stagnant 2-step or 3-step tool cycles (respecting explicit-wait budgets `max_wait_seconds` and `max_wait_calls`).
+  - `wakeup_loop`: Repetitive async `[Message]` ping-pong with a subagent, one-off background command completion (`Task id "..." finished with result:`, normalizing ephemeral `task-N` IDs and `.system_generated/steps/<N>/output.txt` truncation paths), or `< 60s` timer, while exempting advancing bounded progress reports (`1 of 10` -> `2 of 10`). Recurring `>= 60s` `schedule`/cron timers remain observe-only even under `enforce_rules=all`.
 
 ## Commands
 
@@ -37,16 +37,19 @@ All hook executions and CLI commands share a single unified state directory at `
    ```
 
 3. **Configure Bark or Webhook notifications**:
-   Notification URLs can be stored in disk config via `--set` (credentials and paths are masked on terminal output) or injected at runtime via environment variables `AGY_LOOP_GUARD_BARK_URL` and `AGY_LOOP_GUARD_WEBHOOK` (never persisted to disk). Outbound alerts are rate-limited per session by `alert_cooldown_sec` (default `300`s), queued per channel `(trip_id, channel)` in SQLite, and delivered by a detached background worker. By default, outbound payloads include only a short anonymized session hash, rule name, and count (`include_details_in_alerts=false`).
+   Notification URLs can be stored in disk config via `--set` (credentials and paths are masked on terminal output) or injected at runtime via environment variables `AGY_LOOP_GUARD_BARK_URL` and `AGY_LOOP_GUARD_WEBHOOK` (never persisted to disk). By default (`alert_on_observe=false`), Bark/Webhook notifications are sent only for hard-enforced stops (`Stopped`); opt into observe-mode notifications via `--set alert_on_observe=true` or `AGY_LOOP_GUARD_ALERT_ON_OBSERVE=true` (which labels payloads `[Observe] Observed ... (not stopped)` rather than `Stopped`, with an independent `alert_cooldown_sec` cooldown). Outbound alerts are rate-limited per session by `alert_cooldown_sec` (default `300`s), queued per channel `(trip_id, channel)` in SQLite, and delivered by a detached background worker. By default, outbound payloads include only a short anonymized session hash, rule name, and count (`include_details_in_alerts=false`).
    ```bash
    python3 "<plugin-dir>/scripts/loop_guard.py" --set bark_url=https://api.day.app/YOUR_KEY
    python3 "<plugin-dir>/scripts/loop_guard.py" --set webhook_url=https://example.com/webhook
+   python3 "<plugin-dir>/scripts/loop_guard.py" --set alert_on_observe=true
+   python3 "<plugin-dir>/scripts/loop_guard.py" --set max_wait_calls=90
    ```
 
 4. **Configurable keys (`--set key=value`)**:
    - `enabled` (default `true`) & `dry_run` (default `false`: pure exit-layer observation mode that evaluates all rules and logs detections to `stderr` without locking or sending alerts).
    - `enforce_rules` (default `"empty_continuation,verbatim_repeat,readonly_file_loop"`): Comma-separated set of hard-blocking rules, `"all"` (`"*"`), or `"none"`. Overridable in memory via `AGY_LOOP_GUARD_ENFORCE_RULES`.
-   - `max_wait_seconds` (default `5400`, range `60..86400`): Cumulative explicit-wait budget (90 minutes) for loops with verified wait evidence (`Completed At - Created At >= 30s`, explicit `sleep` / `Start-Sleep` / `timeout >= 15s`, or `>= 30s` timer wakeup interval; inter-call model thinking time is never counted as wait).
+   - `alert_on_observe` (default `false`): Observe mode records to `stderr` and `--status` without sending Bark/Webhook notifications unless opted in (`--set alert_on_observe=true` or `AGY_LOOP_GUARD_ALERT_ON_OBSERVE`), labeling observe notifications `Observed` (`[Observe] Observed ... (not stopped)`) rather than `Stopped` under an independent `alert_cooldown_sec` cooldown.
+   - `max_wait_seconds` (default `5400`, range `60..86400`) & `max_wait_calls` (default `90`, `--set max_wait_calls=90`): Explicit-wait budgets for loops with `>= 3` consecutive unchanging/failing calls carrying verified wait evidence (`Completed At - Created At >= 30s` capped by measured wall-clock duration, explicit `sleep` / `Start-Sleep >= 15s`, Windows `cmd` `timeout /t >= 15s` — never POSIX `timeout <sec> <cmd>` command deadlines — or `>= 30s` scheduled `schedule`/cron timer intervals; inter-call and background-task model thinking time is never counted as wait, so a single long-running command never triggers a false loop detection).
    - `max_wakeup_loop_repeats` (default `6`, range `3..50`): Consecutive matching async `[Message]` wakeup ping-pong turns before triggering `wakeup_loop`.
    - `alert_cooldown_sec` (default `300`, range `0..86400`): Minimum seconds between outbound Bark/Webhook notifications for the same session (`0` disables cooldown).
    - `max_empty_continuations` (default `5`, range `2..50`): Consecutive complete substantive-tool-free replies before stopping.

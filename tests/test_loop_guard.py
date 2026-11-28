@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.3`).
+"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.4`).
 
-Covers all v1.2.0, v1.3.0, v1.3.1, v1.3.2, and v1.3.3 audit & adversarial regression vectors:
+Covers all v1.2.0, v1.3.0, v1.3.1, v1.3.2, v1.3.3, and v1.3.4 audit & adversarial regression vectors:
   1. Single-spawn `hooks.json` (no `--probe`), >2 MiB `lastUserInput`, broken `python3` -> `python`
      shim fallback (Debian/Ubuntu-safe), POSIX (`sh`/`cat` isolated `PATH`) & Windows no-Python static
      JSON fallback, unified `AGY_LOOP_GUARD_DATA_DIR` (ignoring `PLUGIN_DATA`), missing `conversationId`
@@ -53,6 +53,11 @@ Covers all v1.2.0, v1.3.0, v1.3.1, v1.3.2, and v1.3.3 audit & adversarial regres
      candidate priority (`enforce_rules="wakeup_loop"` prioritizing `wakeup_loop` over 31x `manage_task`
      observe candidate); P2 wait ratio (`wait_calls * 2 >= streak`) tripping Call #5 after a single fluke
      35s wait followed by 4x 1s fast calls.
+ 13. v1.3.4 Step-by-Step Hook Replay, Background Task Wakeup Loops, POSIX vs Windows `timeout`,
+     Single Long-Call (`streak == 1`) Immunity, `max_wait_calls` Cap, Truncated Output Step Normalization,
+     Silent-by-Default Observe (`alert_on_observe=False`) & `"Observed"` Payloads, Paired `BROWSER_HOST_FACTS`
+     Credit Coalescing, Bounded Progress (`"Finished module k of 10"`) & `/btw` Unlock, and `CONFIG_BOUNDS`
+     Min/Max CLI Validation.
 """
 
 from __future__ import annotations
@@ -98,6 +103,7 @@ def clean_test_env(data_dir: str, extra_env: Optional[Dict[str, str]] = None) ->
     env.pop("AGY_LOOP_GUARD_BARK_URL", None)
     env.pop("AGY_LOOP_GUARD_WEBHOOK", None)
     env.pop("AGY_LOOP_GUARD_ENFORCE_RULES", None)
+    env.pop("AGY_LOOP_GUARD_ALERT_ON_OBSERVE", None)
     env.pop("PLUGIN_DATA", None)
     env["AGY_LOOP_GUARD_DATA_DIR"] = data_dir
     if extra_env:
@@ -984,7 +990,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         3. 16,000-byte file modified at byte 8,001 with restored `mtime_ns` is detected as changed.
         4. `dry_run=true` bypasses an already-tripped lock and logs 5th-read termination without blocking.
         5. Per-channel `alert_outbox` never sends duplicate Bark when Webhook fails + retries; recovers stale
-           `sending` rows; `mask_url` strips `admin:secret123@` credentials; v1.1 migration, GC & manifest v1.3.3.
+           `sending` rows; `mask_url` strips `admin:secret123@` credentials; v1.1 migration, GC & manifest v1.3.4.
         """
         self._set_config("enforce_rules=all")
         # 1. 16x 350 KiB stagnant command outputs (> 5.6 MiB > 4 MiB) across incremental hook calls
@@ -1195,7 +1201,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             hook_srv.shutdown()
             hook_srv.server_close()
 
-        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.3
+        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.4
         legacy_dir = os.path.join(self.data_dir, "sessions")
         os.makedirs(legacy_dir, exist_ok=True)
         with open(os.path.join(legacy_dir, "conv-legacy-01.json"), "w", encoding="utf-8") as f:
@@ -1219,7 +1225,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "plugin.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["version"], "1.3.3")
+        self.assertEqual(manifest["version"], "1.3.4")
         self.assertIsInstance(manifest["repository"], str)
         self.assertEqual(manifest["license"], "MIT")
 
@@ -2820,7 +2826,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         threading.Thread(target=bark_srv.serve_forever, daemon=True).start()
         try:
             bark_url = f"http://127.0.0.1:{bark_srv.server_port}/V133_TOK"
-            mask_env = {"AGY_LOOP_GUARD_BARK_URL": bark_url}
+            mask_env = {"AGY_LOOP_GUARD_BARK_URL": bark_url, "AGY_LOOP_GUARD_ALERT_ON_OBSERVE": "1"}
 
             # Step 2: Session `c-v133-mask` ingests 6 stagnant `call_mcp_tool(get_runtime)` "STOPPED" calls
             t_mask = os.path.join(self.tmp_dir, "v133_mask_spin.jsonl")
@@ -2907,6 +2913,9 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
                 2,
                 f"Expected observe + escalated hard-stop Bark alerts (2 total), got {len(bark_hits)}",
             )
+            self.assertIn("Observed", str(bark_hits[0].get("body", "")))
+            self.assertIn("not stopped", str(bark_hits[0].get("body", "")))
+            self.assertIn("Stopped", str(bark_hits[1].get("body", "")))
         finally:
             bark_srv.shutdown()
             bark_srv.server_close()
@@ -3023,6 +3032,737 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         self.assertEqual(wr_tripped, 1)
         self.assertEqual(wr_rule, "identical_tool_spin")
         self.assertEqual(wr_count, 5)
+
+    def test_13_v134_stepwise_replay_bg_tasks_linux_timeout_single_long_call_and_edge_cases(self) -> None:
+        """End-to-end step-by-step lifecycle hook replay (`PreInvocation` -> `PreToolUse` ->
+        `PostToolUse` without `output` -> `PostInvocation`) covering all 9 Debian 13 audit gaps:
+        (a) High #2: Background `run_command` failure + `[Message]` wakeup re-run loop across fast (`3s`)
+            and slow-thinking (`50s` thinking + `12s` bg = `62s >= 60s`) timing profiles, plus exit-0
+            changing-output (`"Built shard {i}"`) negative control.
+        (b) High #3: Linux `timeout 20 ./flaky_check.sh` & fast-failing `sleep 30 && exit 1` (`1s` wall
+            duration) terminating at `#15` vs Windows `timeout /t 20 /nobreak` explicit wait control.
+        (c) High #4: Single long-running call (`6000s` training run & single `sleep 60` under
+            `max_wait_seconds=60`) never tripping at `streak == 1`, `3x` `sleep 30` tripping at `streak == 3`,
+            and `max_wait_calls=6` safety cap tripping right at `#6`.
+        (d) Truncated large-output `.system_generated/steps/{step_idx}/output.txt` path normalization.
+        (e) Default silent observe (`alert_on_observe=False`) + `--status` `Observed sessions` visibility
+            vs `--set alert_on_observe=true` `"Loop Guard AGY (Observe)"` / `"loop_guard_observed"` payloads.
+        (f) Paired `BROWSER_HOST_FACTS` + subagent `HIGH` `[Message]` coalesced to 1 wakeup credit.
+        (g) Bounded progress `"Finished module k of 10"` exempted + `/btw` `SYSTEM_MESSAGE` unlock.
+        (h) `CONFIG_BOUNDS` strict min/max validation via CLI `--set`.
+        """
+        outer = self
+        tmp_dir = self.tmp_dir
+        data_dir = self.data_dir
+
+        def _fmt_utc(offset_sec: int) -> str:
+            hh = 10 + (offset_sec // 3600)
+            mm = (offset_sec % 3600) // 60
+            ss = offset_sec % 60
+            return f"2026-01-15T{hh:02d}:{mm:02d}:{ss:02d}Z"
+
+        def _query_session(cid: str) -> Tuple[int, str, int]:
+            conn_q = sqlite3.connect(os.path.join(data_dir, "state_v13.sqlite3"))
+            try:
+                row_q = conn_q.execute(
+                    "SELECT tripped, tripped_rule, tripped_count FROM sessions WHERE conversation_id = ?;",
+                    (cid,),
+                ).fetchone()
+                outer.assertIsNotNone(row_q, f"Missing session row for {cid}")
+                return int(row_q[0]), str(row_q[1]), int(row_q[2])
+            finally:
+                conn_q.close()
+
+        class StepReplaySession:
+            """Realistic step-by-step lifecycle hook replay helper matching official Antigravity
+            execution order (`PreInvocation` -> `PreToolUse` -> `PostToolUse` without `output` -> `PostInvocation`).
+            """
+
+            def __init__(
+                self,
+                conv_id: str,
+                transcript_name: str,
+                user_prompt: str = "Execute task",
+                extra_env: Optional[Dict[str, str]] = None,
+            ) -> None:
+                self.conv_id = conv_id
+                self.transcript_path = os.path.join(tmp_dir, transcript_name)
+                self.user_prompt = user_prompt
+                self.extra_env = extra_env
+                write_jsonl(
+                    self.transcript_path,
+                    [{"step_index": 0, "type": "USER_INPUT", "content": user_prompt}],
+                )
+                self.next_step_idx = 1
+                self._sent_initial_input = False
+
+            def append_system_message(self, content: str) -> int:
+                sidx = self.next_step_idx
+                self.next_step_idx += 1
+                append_jsonl(
+                    self.transcript_path,
+                    [{"step_index": sidx, "type": "SYSTEM_MESSAGE", "content": content}],
+                )
+                return sidx
+
+            def invoke_pre_invocation(self) -> Tuple[Dict[str, Any], str]:
+                payload: Dict[str, Any] = {
+                    "conversationId": self.conv_id,
+                    "transcriptPath": self.transcript_path,
+                    "workspacePaths": [tmp_dir],
+                }
+                if not self._sent_initial_input:
+                    payload["lastUserInput"] = self.user_prompt
+                    self._sent_initial_input = True
+                return invoke_hook_full(
+                    "PreInvocation",
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    data_dir,
+                    extra_env=self.extra_env,
+                )
+
+            def invoke_post_invocation(self) -> Tuple[Dict[str, Any], str]:
+                payload: Dict[str, Any] = {
+                    "conversationId": self.conv_id,
+                    "transcriptPath": self.transcript_path,
+                    "workspacePaths": [tmp_dir],
+                }
+                return invoke_hook_full(
+                    "PostInvocation",
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    data_dir,
+                    extra_env=self.extra_env,
+                )
+
+            def step_turn(
+                self,
+                content: str = "",
+                tool_calls: Optional[List[Dict[str, Any]]] = None,
+                generic_outputs: Optional[List[Any]] = None,
+            ) -> Dict[str, Any]:
+                pre_out, _ = self.invoke_pre_invocation()
+                if pre_out.get("terminationBehavior") == "terminate":
+                    return pre_out
+
+                s_pl = self.next_step_idx
+                self.next_step_idx += 1
+                pl_rec: Dict[str, Any] = {
+                    "step_index": s_pl,
+                    "type": "PLANNER_RESPONSE",
+                    "content": content,
+                }
+                if tool_calls:
+                    pl_rec["tool_calls"] = tool_calls
+                append_jsonl(self.transcript_path, [pl_rec])
+
+                if tool_calls:
+                    gen_list = generic_outputs if generic_outputs is not None else ([""] * len(tool_calls))
+                    for tc, gen_item in zip(tool_calls, gen_list):
+                        s_gn = self.next_step_idx
+                        self.next_step_idx += 1
+                        gen_text = gen_item(s_gn) if callable(gen_item) else str(gen_item)
+                        tool_payload: Dict[str, Any] = {
+                            "conversationId": self.conv_id,
+                            "transcriptPath": self.transcript_path,
+                            "stepIdx": s_gn,
+                            "toolCall": tc,
+                            "workspacePaths": [tmp_dir],
+                        }
+                        pre_t = invoke_hook_json(
+                            "PreToolUse",
+                            tool_payload,
+                            data_dir,
+                            extra_env=self.extra_env,
+                        )
+                        outer.assertEqual(pre_t.get("decision"), "allow")
+                        # Official PostToolUse spec: NO `output` field!
+                        post_t = invoke_hook_json(
+                            "PostToolUse",
+                            tool_payload,
+                            data_dir,
+                            extra_env=self.extra_env,
+                        )
+                        outer.assertEqual(post_t, {})
+                        append_jsonl(
+                            self.transcript_path,
+                            [{"step_index": s_gn, "type": "GENERIC", "content": gen_text}],
+                        )
+
+                post_out, _ = self.invoke_post_invocation()
+                return post_out
+
+        enf_all = {"AGY_LOOP_GUARD_ENFORCE_RULES": "all"}
+
+        # ------------------------------------------------------------------
+        # (a) High #2 — Background `run_command` Failure + `[Message]` Wakeup Re-Run Loop
+        # ------------------------------------------------------------------
+        def _bg_generic(t_launch: int, step_no: int) -> str:
+            return (
+                f"Created At: {_fmt_utc(t_launch)}\n"
+                f"Tool is running as a background task with task id: c-bg/task-{step_no}\n"
+                f"Task logs are available at: file:///tmp/.system_generated/tasks/task-{step_no}.log\n"
+                "Log output:\nBooting...\n"
+            )
+
+        def _bg_wakeup_fail(t_finish: int, step_no: int) -> str:
+            return (
+                f"[Message] timestamp={_fmt_utc(t_finish)} sender=c-bg/task-{step_no} "
+                f'priority=MESSAGE_PRIORITY_HIGH content=Task id "c-bg/task-{step_no}" finished with result:\n'
+                "Command exited with code 1.\n\n"
+                "Command output:\nConnection refused\n"
+                f"Log: file:///tmp/.system_generated/tasks/task-{step_no}.log"
+            )
+
+        deploy_tc = [{"name": "run_command", "args": {"CommandLine": "./deploy_worker.sh"}}]
+
+        for profile_name, bg_dur_sec, think_gap_sec in (
+            ("fast_3s", 3, 1),
+            ("slow_think_62s", 12, 50),
+        ):
+            cid_bg = f"c-v134-bg-{profile_name}"
+            rep_bg = StepReplaySession(
+                cid_bg,
+                f"v134_bg_{profile_name}.jsonl",
+                user_prompt="Deploy background worker",
+                extra_env=enf_all,
+            )
+            # Initial background command launch (step 0) before the 6 wakeup re-run rounds
+            cur_t = 0
+            init_res = rep_bg.step_turn(
+                content="Starting background worker deployment.",
+                tool_calls=deploy_tc,
+                generic_outputs=[_bg_generic(cur_t, 0)],
+            )
+            self.assertEqual(init_res, {})
+            cur_t += bg_dur_sec
+            rep_bg.append_system_message(_bg_wakeup_fail(cur_t, 0))
+
+            for round_no in range(1, 7):
+                cur_t += think_gap_sec
+                turn_res = rep_bg.step_turn(
+                    content="Retrying background worker deployment after failure.",
+                    tool_calls=deploy_tc,
+                    generic_outputs=[_bg_generic(cur_t, round_no)],
+                )
+                if round_no < 6:
+                    self.assertEqual(
+                        turn_res,
+                        {},
+                        f"Profile {profile_name} tripped prematurely on Round {round_no}: {turn_res}",
+                    )
+                    cur_t += bg_dur_sec
+                    rep_bg.append_system_message(_bg_wakeup_fail(cur_t, round_no))
+                else:
+                    self.assertEqual(
+                        turn_res.get("terminationBehavior"),
+                        "terminate",
+                        f"Profile {profile_name} failed to terminate on Round 6: {turn_res}",
+                    )
+                    bg_tripped, bg_rule, bg_cnt = _query_session(cid_bg)
+                    self.assertEqual(bg_tripped, 1)
+                    self.assertEqual(bg_rule, "wakeup_loop")
+                    self.assertEqual(bg_cnt, 6)
+
+        # Negative control: 8 wakeup rounds of background commands exiting 0 with changing output ("Built shard {i}")
+        rep_bg_ok = StepReplaySession(
+            "c-v134-bg-shards-ok",
+            "v134_bg_shards_ok.jsonl",
+            user_prompt="Build all shards in background",
+            extra_env=enf_all,
+        )
+        t_ok = 0
+        self.assertEqual(
+            rep_bg_ok.step_turn(
+                content="Launching shard build 0.",
+                tool_calls=[{"name": "run_command", "args": {"CommandLine": "./build_next_shard.sh"}}],
+                generic_outputs=[_bg_generic(t_ok, 0)],
+            ),
+            {},
+        )
+        t_ok += 4
+        rep_bg_ok.append_system_message(
+            f"[Message] timestamp={_fmt_utc(t_ok)} sender=c-bg/task-0 "
+            'priority=MESSAGE_PRIORITY_HIGH content=Task id "c-bg/task-0" finished with result:\n'
+            "Command exited with code 0.\n\n"
+            "Command output:\nBuilt shard 0\n"
+            "Log: file:///tmp/.system_generated/tasks/task-0.log"
+        )
+        for shard_i in range(1, 9):
+            t_ok += 2
+            res_shard = rep_bg_ok.step_turn(
+                content=f"Launching shard build {shard_i}.",
+                tool_calls=[{"name": "run_command", "args": {"CommandLine": "./build_next_shard.sh"}}],
+                generic_outputs=[_bg_generic(t_ok, shard_i)],
+            )
+            self.assertEqual(res_shard, {}, f"False positive on progressing bg shard {shard_i}: {res_shard}")
+            t_ok += 4
+            rep_bg_ok.append_system_message(
+                f"[Message] timestamp={_fmt_utc(t_ok)} sender=c-bg/task-{shard_i} "
+                f'priority=MESSAGE_PRIORITY_HIGH content=Task id "c-bg/task-{shard_i}" finished with result:\n'
+                "Command exited with code 0.\n\n"
+                f"Command output:\nBuilt shard {shard_i}\n"
+                f"Log: file:///tmp/.system_generated/tasks/task-{shard_i}.log"
+            )
+        pre_after_8, _ = rep_bg_ok.invoke_pre_invocation()
+        self.assertEqual(pre_after_8, {})
+        ok_tripped, _, _ = _query_session("c-v134-bg-shards-ok")
+        self.assertEqual(ok_tripped, 0)
+
+        # ------------------------------------------------------------------
+        # (b) High #3 — Linux `timeout 20 failing_cmd` vs Windows `timeout /t 20`
+        # ------------------------------------------------------------------
+        # b.1: Linux `timeout 20 ./flaky_check.sh` failing in 1s x 15 -> terminates right at #15
+        rep_lnx_to = StepReplaySession(
+            "c-v134-linux-timeout",
+            "v134_linux_timeout.jsonl",
+            user_prompt="Run flaky check under timeout",
+            extra_env=enf_all,
+        )
+        for i in range(1, 16):
+            t_s = (i - 1) * 2
+            res_lt = rep_lnx_to.step_turn(
+                tool_calls=[{"name": "run_command", "args": {"CommandLine": "timeout 20 ./flaky_check.sh"}}],
+                generic_outputs=[
+                    f"Created At: {_fmt_utc(t_s)}\nCompleted At: {_fmt_utc(t_s + 1)}\nCommand exited with code 1.\ncheck failed"
+                ],
+            )
+            if i < 15:
+                self.assertEqual(res_lt, {}, f"Linux timeout tripped early at #{i}: {res_lt}")
+            else:
+                self.assertEqual(res_lt.get("terminationBehavior"), "terminate")
+        lt_tripped, lt_rule, lt_cnt = _query_session("c-v134-linux-timeout")
+        self.assertEqual((lt_tripped, lt_rule, lt_cnt), (1, "identical_tool_spin", 15))
+
+        # b.2: `"sleep 30 && exit 1"` in CommandLine yet actually fails in 1s wall-clock x 15 -> terminates at #15
+        rep_fast_slp = StepReplaySession(
+            "c-v134-fast-sleep-fail",
+            "v134_fast_sleep_fail.jsonl",
+            user_prompt="Run command with literal sleep token that fails fast",
+            extra_env=enf_all,
+        )
+        for i in range(1, 16):
+            t_s = (i - 1) * 2
+            res_fs = rep_fast_slp.step_turn(
+                tool_calls=[{"name": "run_command", "args": {"CommandLine": "sleep 30 && exit 1"}}],
+                generic_outputs=[
+                    f"Created At: {_fmt_utc(t_s)}\nCompleted At: {_fmt_utc(t_s + 1)}\nCommand exited with code 1."
+                ],
+            )
+            if i < 15:
+                self.assertEqual(res_fs, {}, f"Fast-failing sleep 30 tripped early at #{i}: {res_fs}")
+            else:
+                self.assertEqual(res_fs.get("terminationBehavior"), "terminate")
+        fs_tripped, fs_rule, fs_cnt = _query_session("c-v134-fast-sleep-fail")
+        self.assertEqual((fs_tripped, fs_rule, fs_cnt), (1, "identical_tool_spin", 15))
+
+        # b.3: Control — Windows `timeout /t 20 /nobreak` (without Completed At AND with 20s duration) x 15 -> {}
+        rep_win_to_no_hdr = StepReplaySession(
+            "c-v134-win-timeout-nohdr",
+            "v134_win_timeout_nohdr.jsonl",
+            user_prompt="Wait with Windows timeout no header",
+            extra_env=enf_all,
+        )
+        rep_win_to_20s = StepReplaySession(
+            "c-v134-win-timeout-20s",
+            "v134_win_timeout_20s.jsonl",
+            user_prompt="Wait with Windows timeout 20s",
+            extra_env=enf_all,
+        )
+        for i in range(15):
+            self.assertEqual(
+                rep_win_to_no_hdr.step_turn(
+                    tool_calls=[{"name": "run_command", "args": {"CommandLine": "timeout /t 20 /nobreak"}}],
+                    generic_outputs=["Waiting for 0 seconds, press CTRL+C to quit ...\nCommand exited with code 0."],
+                ),
+                {},
+            )
+            self.assertEqual(
+                rep_win_to_20s.step_turn(
+                    tool_calls=[{"name": "run_command", "args": {"CommandLine": "timeout /t 20 /nobreak"}}],
+                    generic_outputs=[
+                        f"Created At: {_fmt_utc(i * 20)}\nCompleted At: {_fmt_utc((i + 1) * 20)}\n"
+                        "Waiting for 0 seconds, press CTRL+C to quit ...\nCommand exited with code 0."
+                    ],
+                ),
+                {},
+            )
+        self.assertEqual(_query_session("c-v134-win-timeout-nohdr")[0], 0)
+        self.assertEqual(_query_session("c-v134-win-timeout-20s")[0], 0)
+
+        # ------------------------------------------------------------------
+        # (c) High #4 — Single Long-Running Call (`streak == 1`) NEVER Trips + `max_wait_calls` Safety Cap
+        # ------------------------------------------------------------------
+        # c.1: Single 6000s training command (`10:00:00Z` -> `11:40:00Z`, `6000 >= 5400`) -> {} (`tripped == 0`)
+        rep_single_6000 = StepReplaySession(
+            "c-v134-single-6000",
+            "v134_single_6000.jsonl",
+            user_prompt="Run full training epoch",
+            extra_env=enf_all,
+        )
+        res_6000 = rep_single_6000.step_turn(
+            tool_calls=[{"name": "run_command", "args": {"CommandLine": "python train_model.py --epochs 50"}}],
+            generic_outputs=[
+                "Created At: 2026-01-15T10:00:00Z\nCompleted At: 2026-01-15T11:40:00Z\n"
+                "Command exited with code 0.\nTraining finished."
+            ],
+        )
+        self.assertEqual(res_6000, {})
+        self.assertEqual(rep_single_6000.invoke_pre_invocation()[0], {})
+        self.assertEqual(_query_session("c-v134-single-6000")[0], 0)
+
+        try:
+            self._set_config("max_wait_seconds=60", extra_env=enf_all)
+
+            # c.2a: Single `sleep 60` under `max_wait_seconds=60` -> {} (`streak == 1` never trips!)
+            rep_single_60 = StepReplaySession(
+                "c-v134-single-sleep60",
+                "v134_single_sleep60.jsonl",
+                user_prompt="Wait 60 seconds once",
+                extra_env=enf_all,
+            )
+            self.assertEqual(
+                rep_single_60.step_turn(
+                    tool_calls=[{"name": "run_command", "args": {"CommandLine": "sleep 60"}}],
+                    generic_outputs=[
+                        "Created At: 2026-01-15T10:00:00Z\nCompleted At: 2026-01-15T10:01:00Z\nCommand exited with code 0."
+                    ],
+                ),
+                {},
+            )
+            self.assertEqual(_query_session("c-v134-single-sleep60")[0], 0)
+
+            # c.2b: Unchanging `sleep 30` repeated 3 times (`streak == 3`, `total_wait_sec >= 60`) -> terminates at #3
+            rep_slp30_3 = StepReplaySession(
+                "c-v134-sleep30-streak3",
+                "v134_sleep30_streak3.jsonl",
+                user_prompt="Poll with 30s sleep",
+                extra_env=enf_all,
+            )
+            for k in range(1, 4):
+                res_s30 = rep_slp30_3.step_turn(
+                    tool_calls=[{"name": "run_command", "args": {"CommandLine": "sleep 30"}}],
+                    generic_outputs=[
+                        f"Created At: {_fmt_utc((k - 1) * 30)}\nCompleted At: {_fmt_utc(k * 30)}\nCommand exited with code 0."
+                    ],
+                )
+                if k < 3:
+                    self.assertEqual(res_s30, {}, f"sleep 30 under max_wait_seconds=60 tripped at streak={k}: {res_s30}")
+                else:
+                    self.assertEqual(res_s30.get("terminationBehavior"), "terminate")
+            self.assertEqual(_query_session("c-v134-sleep30-streak3"), (1, "identical_tool_spin", 3))
+
+            # c.3: `max_wait_calls=6` with `max_wait_seconds=86400` + `6x` unchanging `sleep 30` -> terminates at #6
+            self._set_config("max_wait_seconds=86400", extra_env=enf_all)
+            self._set_config("max_wait_calls=6", extra_env=enf_all)
+            rep_mwc6 = StepReplaySession(
+                "c-v134-max-wait-calls-6",
+                "v134_max_wait_calls_6.jsonl",
+                user_prompt="Wait with max_wait_calls=6 cap",
+                extra_env=enf_all,
+            )
+            for k in range(1, 7):
+                res_mwc = rep_mwc6.step_turn(
+                    tool_calls=[{"name": "run_command", "args": {"CommandLine": "sleep 30"}}],
+                    generic_outputs=[
+                        f"Created At: {_fmt_utc((k - 1) * 30)}\nCompleted At: {_fmt_utc(k * 30)}\nCommand exited with code 0."
+                    ],
+                )
+                if k < 6:
+                    self.assertEqual(res_mwc, {}, f"max_wait_calls=6 tripped early at call #{k}: {res_mwc}")
+                else:
+                    self.assertEqual(res_mwc.get("terminationBehavior"), "terminate")
+            self.assertEqual(_query_session("c-v134-max-wait-calls-6"), (1, "identical_tool_spin", 6))
+        finally:
+            self._set_config("max_wait_seconds=5400", extra_env=enf_all)
+            self._set_config("max_wait_calls=90", extra_env=enf_all)
+
+        # ------------------------------------------------------------------
+        # (d) Truncated Large-Output Step Path Normalization
+        # ------------------------------------------------------------------
+        rep_trunc = StepReplaySession(
+            "c-v134-trunc-step-norm",
+            "v134_trunc_step_norm.jsonl",
+            user_prompt="Inspect verbose build log",
+            extra_env=enf_all,
+        )
+        for i in range(1, 16):
+            t_s = (i - 1) * 2
+
+            def _make_trunc_gen(step_idx_val: int, ts_base: int = t_s) -> str:
+                return (
+                    f"Created At: {_fmt_utc(ts_base)}\nCompleted At: {_fmt_utc(ts_base + 1)}\n"
+                    "The tool's output was truncated due to being too long. You can find the full output in a file at "
+                    f"file:///workspace/.system_generated/steps/{step_idx_val}/output.txt.\n"
+                    "Identical body...\nCommand exited with code 0."
+                )
+
+            res_tr = rep_trunc.step_turn(
+                tool_calls=[{"name": "run_command", "args": {"CommandLine": "python dump_verbose_report.py"}}],
+                generic_outputs=[_make_trunc_gen],
+            )
+            if i < 15:
+                self.assertEqual(res_tr, {}, f"Truncated output command tripped early at #{i}: {res_tr}")
+            else:
+                self.assertEqual(res_tr.get("terminationBehavior"), "terminate")
+        self.assertEqual(_query_session("c-v134-trunc-step-norm"), (1, "identical_tool_spin", 15))
+
+        # ------------------------------------------------------------------
+        # (e) Observe Default Silence (`alert_on_observe=False`), `"Observed"` Payload Wording, & `--status`
+        # ------------------------------------------------------------------
+        obs_bark_hits: List[Dict[str, Any]] = []
+        obs_webhook_hits: List[Dict[str, Any]] = []
+
+        class V134BarkHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                obs_bark_hits.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"code":200}')
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        class V134WebhookHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                obs_webhook_hits.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        obs_bark_srv = http.server.HTTPServer(("127.0.0.1", 0), V134BarkHandler)
+        obs_hook_srv = http.server.HTTPServer(("127.0.0.1", 0), V134WebhookHandler)
+        threading.Thread(target=obs_bark_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=obs_hook_srv.serve_forever, daemon=True).start()
+        try:
+            obs_env = {
+                "AGY_LOOP_GUARD_BARK_URL": f"http://127.0.0.1:{obs_bark_srv.server_port}/OBS_TOK",
+                "AGY_LOOP_GUARD_WEBHOOK": f"http://127.0.0.1:{obs_hook_srv.server_port}/webhook",
+            }
+            # Ensure default tiering & default alert_on_observe=False
+            self._set_config("enforce_rules=empty_continuation,verbatim_repeat,readonly_file_loop")
+            self._set_config("alert_on_observe=false")
+
+            rep_obs_silent = StepReplaySession(
+                "c-v134-obs-silent",
+                "v134_obs_silent.jsonl",
+                user_prompt="Check runtime status",
+                extra_env=obs_env,
+            )
+            mcp_stopped_tc = [
+                {
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-obs-134"}},
+                }
+            ]
+            for _ in range(5):
+                self.assertEqual(
+                    rep_obs_silent.step_turn(tool_calls=mcp_stopped_tc, generic_outputs=['{"state": "STOPPED"}']),
+                    {},
+                )
+            time.sleep(0.5)
+            self.assertEqual(len(obs_bark_hits), 0, f"Expected 0 Bark pushes under alert_on_observe=False, got {obs_bark_hits}")
+            self.assertEqual(len(obs_webhook_hits), 0, f"Expected 0 Webhook pushes under alert_on_observe=False, got {obs_webhook_hits}")
+
+            st_obs_proc = subprocess.run(
+                [sys.executable, SCRIPT_PATH, "--status"],
+                cwd=REPO_ROOT,
+                env=clean_test_env(data_dir, obs_env),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=True,
+            )
+            st_obs_out = st_obs_proc.stdout.decode("utf-8", errors="replace")
+            self.assertIn("Observed sessions", st_obs_out)
+            self.assertIn("c-v134-obs-silent", st_obs_out)
+            self.assertIn("identical_tool_spin", st_obs_out)
+
+            # Now opt into `--set alert_on_observe=true` on a fresh session
+            self._set_config("alert_on_observe=true")
+            rep_obs_loud = StepReplaySession(
+                "c-v134-obs-loud",
+                "v134_obs_loud.jsonl",
+                user_prompt="Check runtime status loud",
+                extra_env=obs_env,
+            )
+            for _ in range(5):
+                self.assertEqual(
+                    rep_obs_loud.step_turn(tool_calls=mcp_stopped_tc, generic_outputs=['{"state": "STOPPED"}']),
+                    {},
+                )
+            deadline_loud = time.time() + 5.0
+            while time.time() < deadline_loud and (len(obs_bark_hits) < 1 or len(obs_webhook_hits) < 1):
+                time.sleep(0.05)
+            time.sleep(0.15)
+            self.assertEqual(len(obs_bark_hits), 1, f"Expected 1 Bark observe alert, got {obs_bark_hits}")
+            self.assertEqual(len(obs_webhook_hits), 1, f"Expected 1 Webhook observe alert, got {obs_webhook_hits}")
+            self.assertEqual(obs_bark_hits[0].get("title"), "Loop Guard AGY (Observe)")
+            self.assertIn("Observed identical_tool_spin (not stopped", str(obs_bark_hits[0].get("body", "")))
+            self.assertEqual(obs_webhook_hits[0].get("event"), "loop_guard_observed")
+        finally:
+            self._set_config("alert_on_observe=false")
+            obs_bark_srv.shutdown()
+            obs_bark_srv.server_close()
+            obs_hook_srv.shutdown()
+            obs_hook_srv.server_close()
+
+        # ------------------------------------------------------------------
+        # (f) Paired `BROWSER_HOST_FACTS` + Subagent `HIGH` `[Message]` Coalesced to 1 Wakeup Credit
+        # ------------------------------------------------------------------
+        rep_bhf_pair = StepReplaySession(
+            "c-v134-bhf-coalesce",
+            "v134_bhf_coalesce.jsonl",
+            user_prompt="Verify login page via browser subagent",
+            extra_env=enf_all,
+        )
+        # Pre-wakeup Turn #0 ("waiting for subagent"): unjustified_streak = 1
+        self.assertEqual(
+            rep_bhf_pair.step_turn(content="Dispatched browser check; waiting for subagent report."),
+            {},
+        )
+        rep_bhf_pair.append_system_message(
+            "[Message] timestamp=2026-01-15T10:05:00Z sender=system "
+            "priority=MESSAGE_PRIORITY_LOW content=[BROWSER_HOST_FACTS subagent=browser-sub-1 visited=https://example.com/login]"
+        )
+        rep_bhf_pair.append_system_message(
+            "[Message] timestamp=2026-01-15T10:05:00Z sender=browser-sub-1 "
+            "priority=MESSAGE_PRIORITY_HIGH content=Login page verified"
+        )
+        distinct_empty_replies = [
+            "Alpha verification complete: browser subagent confirmed the login form rendered cleanly.",
+            "Bravo follow-up note: TLS certificate chain and HSTS response headers matched policy.",
+            "Charlie layout audit: OAuth redirect button alignment passed viewport checks on desktop.",
+            "Delta cookie inspection: HttpOnly and SameSite=Lax attributes were present on session cookie.",
+            "Echo accessibility review: ARIA labels and tab focus order covered both credential fields.",
+        ]
+        # Post-wakeup #1..#4 (total 5 tool-free replies including #0):
+        # #1 consumes the 1 coalesced wakeup credit (+0 -> streak stays 1); #2..#4 -> streak = 2, 3, 4 (< 5) -> {}
+        for idx_r in range(4):
+            res_emp = rep_bhf_pair.step_turn(content=distinct_empty_replies[idx_r])
+            self.assertEqual(res_emp, {}, f"Paired wakeup coalescing tripped early at post-wakeup turn #{idx_r + 1}: {res_emp}")
+        # Post-wakeup #5 (6th tool-free reply total -> unjustified_streak == 5 == max_empty_continuations):
+        # Proves paired messages granted EXACTLY 1 credit (if 2 credits, #5 would still return {})!
+        res_emp_5 = rep_bhf_pair.step_turn(content=distinct_empty_replies[4])
+        self.assertEqual(
+            res_emp_5.get("terminationBehavior"),
+            "terminate",
+            f"Paired BROWSER_HOST_FACTS + subagent message granted >1 credit (did not trip on #5): {res_emp_5}",
+        )
+        self.assertEqual(_query_session("c-v134-bhf-coalesce"), (1, "empty_continuation", 5))
+
+        # ------------------------------------------------------------------
+        # (g) Bounded Progress `"Finished module k of 10"` Exempted + `/btw` Unlocks `wakeup_loop`
+        # ------------------------------------------------------------------
+        rep_mod_ok = StepReplaySession(
+            "c-v134-mod-prog-ok",
+            "v134_mod_prog_ok.jsonl",
+            user_prompt="Coordinate 10 module migrations with worker-mod",
+            extra_env=enf_all,
+        )
+        for k in range(1, 9):
+            rep_mod_ok.append_system_message(
+                f"[Message] timestamp={_fmt_utc(k * 5)} sender=worker-mod "
+                f"priority=MESSAGE_PRIORITY_HIGH content=Finished module {k} of 10, ready for next assignment."
+            )
+            res_mod = rep_mod_ok.step_turn(
+                content=f"Dispatching module {k + 1} of 10.",
+                tool_calls=[
+                    {
+                        "name": "send_message",
+                        "args": {"Recipient": "worker-mod", "Message": f"Proceed with module {k + 1} of 10."},
+                    }
+                ],
+                generic_outputs=["Delivered."],
+            )
+            self.assertEqual(res_mod, {}, f"Bounded progress 'Finished module {k} of 10' false-positived: {res_mod}")
+        self.assertEqual(_query_session("c-v134-mod-prog-ok")[0], 0)
+
+        rep_mod_stuck = StepReplaySession(
+            "c-v134-mod-stuck",
+            "v134_mod_stuck.jsonl",
+            user_prompt="Coordinate stuck module migration",
+            extra_env=enf_all,
+        )
+        for j in range(1, 7):
+            rep_mod_stuck.append_system_message(
+                f"[Message] timestamp={_fmt_utc(100 + j * 5)} sender=worker-mod "
+                "priority=MESSAGE_PRIORITY_HIGH content=Finished module 2 of 10, waiting on lock."
+            )
+            res_st = rep_mod_stuck.step_turn(
+                content="Asking worker-mod to retry lock for module 2 of 10.",
+                tool_calls=[
+                    {
+                        "name": "send_message",
+                        "args": {"Recipient": "worker-mod", "Message": "Retry acquiring lock for module 2 of 10."},
+                    }
+                ],
+                generic_outputs=["Delivered."],
+            )
+            if j < 6:
+                self.assertEqual(res_st, {})
+            else:
+                self.assertEqual(res_st.get("terminationBehavior"), "terminate")
+        self.assertEqual(_query_session("c-v134-mod-stuck"), (1, "wakeup_loop", 6))
+
+        # Append `/btw` SYSTEM_MESSAGE from `sender=user` -> `PreInvocation` MUST unlock (`{}`)!
+        rep_mod_stuck.append_system_message(
+            "[Message] timestamp=2026-01-15T10:10:00Z sender=user content=/btw abort worker sync and summarize"
+        )
+        btw_unlock_out, _ = rep_mod_stuck.invoke_pre_invocation()
+        self.assertEqual(btw_unlock_out, {})
+        self.assertEqual(_query_session("c-v134-mod-stuck")[0], 0)
+
+        # ------------------------------------------------------------------
+        # (h) `CONFIG_BOUNDS` Min/Max Validation via `--set`
+        # ------------------------------------------------------------------
+        bounds_data_dir = os.path.join(tmp_dir, "v134_bounds_state")
+        os.makedirs(bounds_data_dir, exist_ok=True)
+
+        def _run_set_bounds(kv: str) -> subprocess.CompletedProcess:  # type: ignore[type-arg]
+            return subprocess.run(
+                [sys.executable, SCRIPT_PATH, "--set", kv],
+                cwd=REPO_ROOT,
+                env=clean_test_env(bounds_data_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+
+        for key_b in ("max_wait_seconds", "max_wait_calls", "similarity_threshold", "alert_cooldown_sec"):
+            self.assertIn(key_b, loop_guard.CONFIG_BOUNDS, f"Missing {key_b} in CONFIG_BOUNDS")
+            lo_b, hi_b = loop_guard.CONFIG_BOUNDS[key_b]
+            if isinstance(loop_guard.DEFAULT_CONFIG[key_b], float):
+                below_s = f"{lo_b - 0.01:.2f}"
+                above_s = f"{hi_b + 0.01:.2f}"
+                min_s = f"{lo_b:.2f}"
+                max_s = f"{hi_b:.2f}"
+            else:
+                below_s = str(int(lo_b) - 1)
+                above_s = str(int(hi_b) + 1)
+                min_s = str(int(lo_b))
+                max_s = str(int(hi_b))
+
+            p_below = _run_set_bounds(f"{key_b}={below_s}")
+            self.assertEqual(p_below.returncode, 1, f"--set {key_b}={below_s} should fail (rc=1)")
+            p_above = _run_set_bounds(f"{key_b}={above_s}")
+            self.assertEqual(p_above.returncode, 1, f"--set {key_b}={above_s} should fail (rc=1)")
+
+            p_min = _run_set_bounds(f"{key_b}={min_s}")
+            self.assertEqual(p_min.returncode, 0, f"--set {key_b}={min_s} failed: {p_min.stdout!r} {p_min.stderr!r}")
+            with open(os.path.join(bounds_data_dir, "config.json"), "r", encoding="utf-8") as f:
+                cfg_min = json.load(f)
+            self.assertAlmostEqual(float(cfg_min[key_b]), float(min_s), places=4)
+
+            p_max = _run_set_bounds(f"{key_b}={max_s}")
+            self.assertEqual(p_max.returncode, 0, f"--set {key_b}={max_s} failed: {p_max.stdout!r} {p_max.stderr!r}")
+            with open(os.path.join(bounds_data_dir, "config.json"), "r", encoding="utf-8") as f:
+                cfg_max = json.load(f)
+            self.assertAlmostEqual(float(cfg_max[key_b]), float(max_s), places=4)
 
 
 if __name__ == "__main__":
