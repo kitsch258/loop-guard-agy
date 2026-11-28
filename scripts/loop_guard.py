@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Loop Guard AGY (v1.3.2) — Conversation loop guard plugin for Google Antigravity.
+"""Loop Guard AGY (v1.3.3) — Conversation loop guard plugin for Google Antigravity.
 
 Standard-library Python >= 3.8 lifecycle hook (`PreToolUse`, `PostToolUse`,
 `PreInvocation`, `PostInvocation`) compatible with Windows, macOS, and Linux
 across Antigravity Desktop, Web Remote-Control, IDE, and CLI (`agy`).
 
-Key v1.3.2 design properties:
+Key v1.3.3 design properties:
   1. Single-spawn `--hook-event` binding with static JSON fallbacks, 16 MiB
      stdin buffer, isolated path-derived fallback IDs when `conversationId` is
      absent, and unified state storage under `~/.gemini/antigravity/plugin_data/loop-guard-agy`
@@ -1510,6 +1510,8 @@ def new_detector_state(seen_wakeups: Optional[List[str]] = None) -> Dict[str, An
         "last_step_ts": None,
         "last_wakeup_sender": "",
         "last_wakeup_body": "",
+        "last_observe_alert_at": 0.0,
+        "last_observe_alert_sig": "",
         "pending_planner": None,
     }
 
@@ -1542,7 +1544,7 @@ def load_detector_state(raw_json: str) -> Dict[str, Any]:
                     base[k] = parsed[k]
                 elif k in ("running_fence", "pending_planner") and k in parsed:
                     base[k] = parsed[k]
-            for ts_key in ("last_wakeup_ts", "last_timer_wakeup_ts", "last_step_ts"):
+            for ts_key in ("last_wakeup_ts", "last_timer_wakeup_ts", "last_step_ts", "last_observe_alert_at"):
                 if ts_key in parsed and isinstance(parsed[ts_key], (int, float)) and not isinstance(parsed[ts_key], bool):
                     f_ts = float(parsed[ts_key])
                     if math.isfinite(f_ts):
@@ -1587,6 +1589,7 @@ def clear_text_windows_on_progress(det: Dict[str, Any]) -> None:
 def record_verified_progress(det: Dict[str, Any]) -> None:
     det["stagnant_tool_seq"] = []
     det["wakeup_turn_window"] = []
+    det["last_observe_alert_sig"] = ""
     clear_text_windows_on_progress(det)
 
 
@@ -2235,6 +2238,7 @@ def evaluate_detector_state(
     include_unconsumed_posttool: bool = False,
     cwd: str = "",
     ws_paths: Optional[List[str]] = None,
+    enforced_rules: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """Evaluate `det` (plus any buffered `pending_planner` preview) without mutating `det`."""
     eval_det = copy.deepcopy(det)
@@ -2242,6 +2246,13 @@ def evaluate_detector_state(
         pp = eval_det["pending_planner"]
         eval_det["pending_planner"] = None
         _commit_planner_record(eval_det, pp, cfg, cwd=cwd, ws_paths=ws_paths)
+
+    eff_enforced = (
+        enforced_rules
+        if enforced_rules is not None
+        else parse_enforce_rules(str(cfg.get("enforce_rules", DEFAULT_CONFIG["enforce_rules"])))
+    )
+    candidates: List[Dict[str, Any]] = []
 
     max_empty = int(cfg.get("max_empty_continuations", 5))
     max_long_split = int(cfg.get("max_long_split_continuations", 8))
@@ -2288,13 +2299,14 @@ def evaluate_detector_state(
                 eval_det["stagnant_tool_seq"] = (eval_det["stagnant_tool_seq"] + ev_items)[-stag_cap:]
 
     # 1a. Consecutive near-identical substantive-tool-free replies
+    verbatim_cand: Optional[Dict[str, Any]] = None
     trw = eval_det.get("text_repeat_window") or []
     if len(trw) >= max_similar:
         tail_t = trw[-max_similar:]
         req_thresh = max(sim_thresh, 0.96) if any(bool(cs) for _, cs in tail_t[1:]) else sim_thresh
         min_sim = min(text_similarity(str(tail_t[k][0]), str(tail_t[k + 1][0])) for k in range(len(tail_t) - 1))
         if min_sim >= req_thresh:
-            return {
+            verbatim_cand = {
                 "tripped": True,
                 "rule": "verbatim_repeat",
                 "count": max_similar,
@@ -2302,41 +2314,46 @@ def evaluate_detector_state(
             }
 
     # 1b. Consecutive identical short substantive-tool-free replies
-    sew = eval_det.get("short_exact_window") or []
-    if len(sew) >= max(4, max_similar + 1):
-        return {
-            "tripped": True,
-            "rule": "verbatim_repeat",
-            "count": len(sew),
-            "detail": f"{len(sew)} consecutive identical short replies",
-        }
-
-    # 1c. 2-step alternating text ping-pong (`A -> B -> A -> B -> A -> B`, 3 cycles = 6 turns)
-    rtf = eval_det.get("recent_toolfree_texts") or []
-    pp_cycles = max_similar
-    pp_needed = 2 * pp_cycles
-    if len(rtf) >= pp_needed:
-        win_pp = rtf[-pp_needed:]
-        evens = [str(win_pp[2 * k][0]) for k in range(pp_cycles)]
-        odds = [str(win_pp[2 * k + 1][0]) for k in range(pp_cycles)]
-        sustained_split = all(bool(item[1]) for item in win_pp[2:])
-        eff_pp_thresh = max(sim_thresh, 0.96) if sustained_split else sim_thresh
-
-        def _pair_sim_ok(a_txt: str, b_txt: str) -> bool:
-            min_l = 10 if (has_cjk(a_txt) or has_cjk(b_txt)) else 24
-            if len(a_txt) < min_l or len(b_txt) < min_l:
-                return a_txt == b_txt and bool(a_txt)
-            return text_similarity(a_txt, b_txt) >= eff_pp_thresh
-
-        even_ok = all(_pair_sim_ok(evens[k], evens[k + 1]) for k in range(pp_cycles - 1))
-        odd_ok = all(_pair_sim_ok(odds[k], odds[k + 1]) for k in range(pp_cycles - 1))
-        if even_ok and odd_ok:
-            return {
+    if verbatim_cand is None:
+        sew = eval_det.get("short_exact_window") or []
+        if len(sew) >= max(4, max_similar + 1):
+            verbatim_cand = {
                 "tripped": True,
                 "rule": "verbatim_repeat",
-                "count": pp_needed,
-                "detail": f"alternating 2-step reply ping-pong repeated {pp_cycles} cycles",
+                "count": len(sew),
+                "detail": f"{len(sew)} consecutive identical short replies",
             }
+
+    # 1c. 2-step alternating text ping-pong (`A -> B -> A -> B -> A -> B`, 3 cycles = 6 turns)
+    if verbatim_cand is None:
+        rtf = eval_det.get("recent_toolfree_texts") or []
+        pp_cycles = max_similar
+        pp_needed = 2 * pp_cycles
+        if len(rtf) >= pp_needed:
+            win_pp = rtf[-pp_needed:]
+            evens = [str(win_pp[2 * k][0]) for k in range(pp_cycles)]
+            odds = [str(win_pp[2 * k + 1][0]) for k in range(pp_cycles)]
+            sustained_split = all(bool(item[1]) for item in win_pp[2:])
+            eff_pp_thresh = max(sim_thresh, 0.96) if sustained_split else sim_thresh
+
+            def _pair_sim_ok(a_txt: str, b_txt: str) -> bool:
+                min_l = 10 if (has_cjk(a_txt) or has_cjk(b_txt)) else 24
+                if len(a_txt) < min_l or len(b_txt) < min_l:
+                    return a_txt == b_txt and bool(a_txt)
+                return text_similarity(a_txt, b_txt) >= eff_pp_thresh
+
+            even_ok = all(_pair_sim_ok(evens[k], evens[k + 1]) for k in range(pp_cycles - 1))
+            odd_ok = all(_pair_sim_ok(odds[k], odds[k + 1]) for k in range(pp_cycles - 1))
+            if even_ok and odd_ok:
+                verbatim_cand = {
+                    "tripped": True,
+                    "rule": "verbatim_repeat",
+                    "count": pp_needed,
+                    "detail": f"alternating 2-step reply ping-pong repeated {pp_cycles} cycles",
+                }
+
+    if verbatim_cand is not None:
+        candidates.append(verbatim_cand)
 
     # 2. Substantive-tool-free self-continuation (`empty_continuation`)
     tsum = eval_det.get("trailing_empty_summary") or new_empty_summary()
@@ -2346,36 +2363,42 @@ def evaluate_detector_state(
     eff_max_split = max_long_split + wakeup_credits
 
     if max_unjust >= max_empty:
-        return {
-            "tripped": True,
-            "rule": "empty_continuation",
-            "count": max_unjust,
-            "detail": f"{max_unjust} consecutive complete replies without substantive tool calls or user input",
-        }
-    if total_empty >= eff_max_split:
-        return {
-            "tripped": True,
-            "rule": "empty_continuation",
-            "count": total_empty,
-            "detail": f"{total_empty} consecutive split continuations reached safety budget ({eff_max_split})",
-        }
+        candidates.append(
+            {
+                "tripped": True,
+                "rule": "empty_continuation",
+                "count": max_unjust,
+                "detail": f"{max_unjust} consecutive complete replies without substantive tool calls or user input",
+            }
+        )
+    elif total_empty >= eff_max_split:
+        candidates.append(
+            {
+                "tripped": True,
+                "rule": "empty_continuation",
+                "count": total_empty,
+                "detail": f"{total_empty} consecutive split continuations reached safety budget ({eff_max_split})",
+            }
+        )
 
     # 3. Rapid unchanging polling tool calls (`max_stagnant_poll_calls = 30`)
+    ident_cand: Optional[Dict[str, Any]] = None
     poll_counts = eval_det.get("stagnant_poll_counts") or {}
     for psig, pcnt_raw in poll_counts.items():
         pcnt = int(pcnt_raw or 0)
         if pcnt >= max_poll_stag:
             ptool = str(psig).split(":", 1)[0]
-            return {
+            ident_cand = {
                 "tripped": True,
                 "rule": "identical_tool_spin",
                 "count": pcnt,
                 "detail": f"rapid unchanging poll '{ptool}' repeated {pcnt}x without output change",
             }
+            break
 
     # 4. Consecutive stagnant identical tool / command / overwrite calls (with explicit-wait budget)
     stag_seq = eval_det.get("stagnant_tool_seq") or []
-    if stag_seq:
+    if ident_cand is None and stag_seq:
         tail_sig, _, _ = _unpack_stag_item(stag_seq[-1])
         tail_tool = tail_sig.split(":", 1)[0]
         streak = 0
@@ -2394,21 +2417,24 @@ def evaluate_detector_state(
                 fast_non_wait_calls += 1
 
         ident_limit = max_cmd_ident if tail_tool in COMMAND_TOOLS else max_ident_tools
-        if wait_calls > 0 and fast_non_wait_calls < ident_limit:
+        if wait_calls > 0 and (wait_calls * 2 >= streak) and fast_non_wait_calls < ident_limit:
             if total_wait_sec >= max_wait_sec:
-                return {
+                ident_cand = {
                     "tripped": True,
                     "rule": "identical_tool_spin",
                     "count": streak,
                     "detail": f"explicit wait loop '{tail_tool}' exceeded {int(total_wait_sec)}s wait budget ({streak}x)",
                 }
         elif streak >= ident_limit:
-            return {
+            ident_cand = {
                 "tripped": True,
                 "rule": "identical_tool_spin",
                 "count": streak,
                 "detail": f"stagnant '{tail_tool}' repeated {streak}x without output or file content change",
             }
+
+    if ident_cand is not None:
+        candidates.append(ident_cand)
 
     # 5. Stagnant 2-step or 3-step tool cycles (with explicit-wait budget)
     sigs_only = [_unpack_stag_item(x)[0] for x in stag_seq]
@@ -2451,22 +2477,28 @@ def evaluate_detector_state(
                                 )
                                 break
                         if total_cycle_wait_sec >= max_wait_sec:
-                            return {
+                            candidates.append(
+                                {
+                                    "tripped": True,
+                                    "rule": "tool_cycle_spin",
+                                    "count": cycle_count,
+                                    "detail": (
+                                        f"explicit wait {period}-step tool cycle ({cycle_names}) "
+                                        f"exceeded {int(total_cycle_wait_sec)}s wait budget ({cycle_count}x)"
+                                    ),
+                                }
+                            )
+                            break
+                    else:
+                        candidates.append(
+                            {
                                 "tripped": True,
                                 "rule": "tool_cycle_spin",
                                 "count": cycle_count,
-                                "detail": (
-                                    f"explicit wait {period}-step tool cycle ({cycle_names}) "
-                                    f"exceeded {int(total_cycle_wait_sec)}s wait budget ({cycle_count}x)"
-                                ),
+                                "detail": f"stagnant {period}-step tool cycle ({cycle_names}) repeated {cycle_count}x without progress",
                             }
-                    else:
-                        return {
-                            "tripped": True,
-                            "rule": "tool_cycle_spin",
-                            "count": cycle_count,
-                            "detail": f"stagnant {period}-step tool cycle ({cycle_names}) repeated {cycle_count}x without progress",
-                        }
+                        )
+                        break
 
     # 6. Async wakeup ping-pong (`wakeup_loop`)
     w_win = eval_det.get("wakeup_turn_window") or []
@@ -2475,14 +2507,21 @@ def evaluate_detector_state(
         is_slow_timer = bool(w_tail[1:]) and all(
             x.get("kind") == "timer" and float(x.get("interval_sec", -1.0)) >= 60.0 for x in w_tail[1:]
         )
-        return {
-            "tripped": True,
-            "rule": "wakeup_loop",
-            "count": len(w_win),
-            "detail": f"repetitive {w_tail[-1]['kind']} wakeup ping-pong with '{w_tail[-1]['peer']}' repeated {len(w_win)}x",
-            "observe_only": is_slow_timer,
-        }
+        candidates.append(
+            {
+                "tripped": True,
+                "rule": "wakeup_loop",
+                "count": len(w_win),
+                "detail": f"repetitive {w_tail[-1]['kind']} wakeup ping-pong with '{w_tail[-1]['peer']}' repeated {len(w_win)}x",
+                "observe_only": is_slow_timer,
+            }
+        )
 
+    for cand in candidates:
+        if (str(cand.get("rule") or "") in eff_enforced) and not bool(cand.get("observe_only", False)):
+            return cand
+    if candidates:
+        return candidates[0]
     return {
         "tripped": False,
         "rule": "",
@@ -2497,7 +2536,7 @@ def inspect_transcript_for_loops(
     cursor_step_idx: int = -1,
     progress_anchor_step_idx: int = -1,
 ) -> Dict[str, Any]:
-    """Pure batch evaluator over `steps` using the exact v1.3.2 incremental detector engine."""
+    """Pure batch evaluator over `steps` using the exact v1.3.3 incremental detector engine."""
     anchor_step_idx = max(cursor_step_idx, progress_anchor_step_idx)
     latest_step_idx = -1
     user_cjk = False
@@ -3088,6 +3127,7 @@ def _reset_session_for_unlock(
     fresh_det["last_step_ts"] = det.get("last_step_ts")
     fresh_det["last_wakeup_sender"] = str(det.get("last_wakeup_sender") or "")
     fresh_det["last_wakeup_body"] = str(det.get("last_wakeup_body") or "")
+    fresh_det["last_observe_alert_at"] = float(det.get("last_observe_alert_at") or 0.0)
     det.clear()
     det.update(fresh_det)
 
@@ -3179,13 +3219,22 @@ def _maybe_enqueue_alerts(
     count: int,
     detail: str,
     now: float,
+    is_observe: bool = False,
+    det: Optional[Dict[str, Any]] = None,
 ) -> str:
     bark_u = str(cfg.get("bark_url") or "").strip()
     hook_u = str(cfg.get("webhook_url") or "").strip()
     if not bark_u and not hook_u:
         return ""
     cooldown = float(cfg.get("alert_cooldown_sec", 300))
-    last_alert = float(sess.get("last_alert_at") or 0.0)
+    obs_sig = ""
+    if is_observe and det is not None:
+        obs_sig = f"{rule}:{short_sig(detail)[:8]}"
+        if obs_sig == str(det.get("last_observe_alert_sig") or ""):
+            return ""
+        last_alert = float(det.get("last_observe_alert_at") or 0.0)
+    else:
+        last_alert = float(sess.get("last_alert_at") or 0.0)
     if cooldown > 0 and last_alert > 0 and (now - last_alert) < cooldown:
         return ""
     enqueued = False
@@ -3210,7 +3259,11 @@ def _maybe_enqueue_alerts(
         )
         enqueued = True
     if enqueued:
-        sess["last_alert_at"] = now
+        if is_observe and det is not None:
+            det["last_observe_alert_at"] = now
+            det["last_observe_alert_sig"] = obs_sig
+        else:
+            sess["last_alert_at"] = now
         return trip_id
     return ""
 
@@ -4044,15 +4097,21 @@ def run_hook_mode(explicit_event: str = "") -> int:
                     include_unconsumed_posttool=(transcript_path is None),
                     cwd=cwd,
                     ws_paths=ws_paths,
+                    enforced_rules=enforced_rules_set,
                 )
 
                 # Stage 2 file-read termination runs ONLY on `PreInvocation`:
                 # Re-query `read_events` AND re-verify live disk version!
                 term_at = int(cfg.get("read_terminate_threshold", 5))
                 win_steps = int(cfg.get("read_window_steps", 40))
+                curr_is_hard = (
+                    bool(analysis["tripped"])
+                    and (str(analysis["rule"]) in enforced_rules_set)
+                    and not bool(analysis.get("observe_only", False))
+                )
                 if (
                     event_name == "PreInvocation"
-                    and not analysis["tripped"]
+                    and not curr_is_hard
                     and int(sess["pending_read_count"]) >= term_at
                     and sess["pending_read_version"]
                 ):
@@ -4073,12 +4132,25 @@ def run_hook_mode(explicit_event: str = "") -> int:
 
                     if live_ver is not None and live_ver == p_ver and comp_c >= 1 and (comp_c + den_c) >= term_at:
                         total_r = comp_c + den_c
-                        analysis = {
+                        ro_cand = {
                             "tripped": True,
                             "rule": "readonly_file_loop",
                             "count": total_r,
                             "detail": f"unchanged file range '{sess['pending_read_label']}' requested {total_r}x",
                         }
+                        if ("readonly_file_loop" in enforced_rules_set) or (not analysis["tripped"]):
+                            analysis = ro_cand
+                        else:
+                            sess.update(
+                                {
+                                    "pending_read_slice": "",
+                                    "pending_read_version": "",
+                                    "pending_read_path": "",
+                                    "pending_read_norm_key": "",
+                                    "pending_read_label": "",
+                                    "pending_read_count": 0,
+                                }
+                            )
                     else:
                         sess.update(
                             {
@@ -4129,7 +4201,17 @@ def run_hook_mode(explicit_event: str = "") -> int:
                                 )
                             obs_trip_id = uuid.uuid4().hex[:16]
                             outbox_trip_id = _maybe_enqueue_alerts(
-                                conn, sess, cfg, conv_id, obs_trip_id, rule, count, detail, now
+                                conn,
+                                sess,
+                                cfg,
+                                conv_id,
+                                obs_trip_id,
+                                rule,
+                                count,
+                                detail,
+                                now,
+                                is_observe=True,
+                                det=det,
                             )
                             sess["updated_at"] = now
                             persist_session_row(conn, sess, det)
@@ -4168,6 +4250,7 @@ def run_hook_mode(explicit_event: str = "") -> int:
                                 "terminationBehavior": "terminate",
                             }
                 else:
+                    det["last_observe_alert_sig"] = ""
                     sess["updated_at"] = now
                     persist_session_row(conn, sess, det)
                     conn.execute("COMMIT;")
@@ -4365,7 +4448,20 @@ def run_selftest() -> int:
     r_wc = inspect_transcript_for_loops(s_w_cron, cfg)
     assert r_wc["tripped"] and r_wc["rule"] == "wakeup_loop" and r_wc["observe_only"], f"Self-test 8b failed: {r_wc}"
 
-    print("Loop Guard AGY v1.3.2 self-test PASSED.")
+    # 9. v1.3.3 Enforced candidate priority over observe-only & majority explicit-wait ratio
+    det_prio = new_detector_state()
+    det_prio["stagnant_poll_counts"] = {"manage_task:deadbeef": 31}
+    for idx in range(6):
+        det_prio["wakeup_turn_window"].append({"peer": "worker-01", "kind": "agent", "interval_sec": 2.0})
+    r_prio = evaluate_detector_state(det_prio, cfg, enforced_rules={"wakeup_loop"})
+    assert r_prio["tripped"] and r_prio["rule"] == "wakeup_loop", f"Self-test 9a failed: {r_prio}"
+
+    det_fluke = new_detector_state()
+    det_fluke["stagnant_tool_seq"] = [["mcp_check:deadbeef", 35.0, True]] + [["mcp_check:deadbeef", 0.0, False]] * 4
+    r_fluke = evaluate_detector_state(det_fluke, cfg, enforced_rules=VALID_RULES)
+    assert r_fluke["tripped"] and r_fluke["rule"] == "identical_tool_spin" and r_fluke["count"] == 5, f"Self-test 9b failed: {r_fluke}"
+
+    print("Loop Guard AGY v1.3.3 self-test PASSED.")
     return 0
 
 
@@ -4486,7 +4582,7 @@ def run_cli_mode(args: argparse.Namespace) -> int:
     enf_display = ", ".join(r for r in CANONICAL_RULE_ORDER if r in enf_set) if enf_set else "(none)"
     obs_display = ", ".join(r for r in CANONICAL_RULE_ORDER if r not in enf_set) or "(none)"
 
-    print("=== Loop Guard AGY v1.3.2 Status ===")
+    print("=== Loop Guard AGY v1.3.3 Status ===")
     if cfg.get("_config_error"):
         print(f"Config status                  : ERROR ({cfg['_config_error']}) — fail-open dry_run active")
     print(f"Enabled                        : {cfg.get('enabled', True)} (dry_run={cfg.get('dry_run', False)})")
@@ -4527,7 +4623,7 @@ def run_cli_mode(args: argparse.Namespace) -> int:
 
 def main() -> int:
     global BOUND_HOOK_EVENT
-    parser = argparse.ArgumentParser(description="Loop Guard AGY v1.3.2 CLI & lifecycle hook")
+    parser = argparse.ArgumentParser(description="Loop Guard AGY v1.3.3 CLI & lifecycle hook")
     parser.add_argument(
         "--hook-event",
         choices=["PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation"],

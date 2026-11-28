@@ -7,7 +7,7 @@ description: >-
   a stopped conversation.
 ---
 
-# Loop Guard AGY (v1.3.2)
+# Loop Guard AGY (v1.3.3)
 
 Locate `loop_guard.py` relative to this skill directory (`../../scripts/loop_guard.py`), whether installed globally (`~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py`) or in a workspace (`.agents/plugins/loop-guard-agy/scripts/loop_guard.py`). Compatible with Python `>= 3.8` standard library (`python3`, `python`, or `py -3`).
 

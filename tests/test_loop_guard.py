@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.2`).
+"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.3`).
 
-Covers all v1.2.0, v1.3.0, v1.3.1, and v1.3.2 audit & adversarial regression vectors:
+Covers all v1.2.0, v1.3.0, v1.3.1, v1.3.2, and v1.3.3 audit & adversarial regression vectors:
   1. Single-spawn `hooks.json` (no `--probe`), >2 MiB `lastUserInput`, broken `python3` -> `python`
      shim fallback (Debian/Ubuntu-safe), POSIX (`sh`/`cat` isolated `PATH`) & Windows no-Python static
      JSON fallback, unified `AGY_LOOP_GUARD_DATA_DIR` (ignoring `PLUGIN_DATA`), missing `conversationId`
@@ -47,6 +47,12 @@ Covers all v1.2.0, v1.3.0, v1.3.1, and v1.3.2 audit & adversarial regression vec
      agent-to-agent fuzzy ping-pong `wakeup_loop` + non-auto-unlock vs `>= 60s` scheduled timer observe-only
      & real `BROWSER_HOST_FACTS`; 300s per-session alert cooldown; denied read no-ID non-penetration & wide
      parallel FIFO `PostToolUse` consumption.
+ 12. v1.3.3 Observe-Never-Masks-Enforced Priority, Hard-Stop Alert Escalation & P2 Wait Ratio:
+     default-tier observe-only `identical_tool_spin` never masking Stage 2 `readonly_file_loop` hard-stop
+     + hard-stop Bark alert escalation inside 300s observe cooldown; intra-`evaluate_detector_state`
+     candidate priority (`enforce_rules="wakeup_loop"` prioritizing `wakeup_loop` over 31x `manage_task`
+     observe candidate); P2 wait ratio (`wait_calls * 2 >= streak`) tripping Call #5 after a single fluke
+     35s wait followed by 4x 1s fast calls.
 """
 
 from __future__ import annotations
@@ -978,7 +984,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         3. 16,000-byte file modified at byte 8,001 with restored `mtime_ns` is detected as changed.
         4. `dry_run=true` bypasses an already-tripped lock and logs 5th-read termination without blocking.
         5. Per-channel `alert_outbox` never sends duplicate Bark when Webhook fails + retries; recovers stale
-           `sending` rows; `mask_url` strips `admin:secret123@` credentials; v1.1 migration, GC & manifest v1.3.2.
+           `sending` rows; `mask_url` strips `admin:secret123@` credentials; v1.1 migration, GC & manifest v1.3.3.
         """
         self._set_config("enforce_rules=all")
         # 1. 16x 350 KiB stagnant command outputs (> 5.6 MiB > 4 MiB) across incremental hook calls
@@ -1189,7 +1195,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             hook_srv.shutdown()
             hook_srv.server_close()
 
-        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.2
+        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.3
         legacy_dir = os.path.join(self.data_dir, "sessions")
         os.makedirs(legacy_dir, exist_ok=True)
         with open(os.path.join(legacy_dir, "conv-legacy-01.json"), "w", encoding="utf-8") as f:
@@ -1213,7 +1219,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "plugin.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["version"], "1.3.2")
+        self.assertEqual(manifest["version"], "1.3.3")
         self.assertIsInstance(manifest["repository"], str)
         self.assertEqual(manifest["license"], "MIT")
 
@@ -2770,6 +2776,253 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             self.assertEqual(det_fifo.get("stagnant_tool_seq"), [])
         finally:
             conn_e2.close()
+
+    def test_12_v133_observe_never_masks_enforced_alert_escalation_and_wait_ratio(self) -> None:
+        """End-to-end verification of all `v1.3.3` audit & adversarial regression vectors:
+        (a) Default tiering (`identical_tool_spin` observe-only NEVER masks Stage 2 `readonly_file_loop`
+            hard-stop, and observe alerts do not consume hard-stop `last_alert_at` 300s cooldown).
+        (b) Intra-`evaluate_detector_state` candidate priority (`enforce_rules="wakeup_loop"` prioritizes
+            hard-enforced `wakeup_loop` over 31x rapid `manage_task(status)` observe candidate).
+        (c) P2 wait ratio (`wait_calls * 2 >= streak`): 1 fluke 35s call + 4x 1s fast calls trips
+            `terminate` right on Call #5 (`streak=5, wait_calls=1`).
+        """
+        def _query_session(cid: str) -> Tuple[int, str, int, int]:
+            conn_q = sqlite3.connect(os.path.join(self.data_dir, "state_v13.sqlite3"))
+            try:
+                row_q = conn_q.execute(
+                    "SELECT tripped, tripped_rule, tripped_count, pending_read_count "
+                    "FROM sessions WHERE conversation_id = ?;",
+                    (cid,),
+                ).fetchone()
+                self.assertIsNotNone(row_q, f"Missing session row for {cid}")
+                return int(row_q[0]), str(row_q[1]), int(row_q[2]), int(row_q[3])
+            finally:
+                conn_q.close()
+
+        # ------------------------------------------------------------------
+        # (a) Default Tiering (`identical_tool_spin` observe-only NEVER masks Stage 2 `readonly_file_loop` hard-stop)
+        #     + Hard-Stop Bark Alert Escalation Within 300s Cooldown
+        # ------------------------------------------------------------------
+        bark_hits: List[Dict[str, Any]] = []
+
+        class V133BarkHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                bark_hits.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"code":200}')
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        bark_srv = http.server.HTTPServer(("127.0.0.1", 0), V133BarkHandler)
+        threading.Thread(target=bark_srv.serve_forever, daemon=True).start()
+        try:
+            bark_url = f"http://127.0.0.1:{bark_srv.server_port}/V133_TOK"
+            mask_env = {"AGY_LOOP_GUARD_BARK_URL": bark_url}
+
+            # Step 2: Session `c-v133-mask` ingests 6 stagnant `call_mcp_tool(get_runtime)` "STOPPED" calls
+            t_mask = os.path.join(self.tmp_dir, "v133_mask_spin.jsonl")
+            s_mask: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Connect runtime and read file"}]
+            for i in range(6):
+                s_mask.append(
+                    {
+                        "step_index": i * 2 + 1,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "call_mcp_tool",
+                                "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-mask"}},
+                            }
+                        ],
+                    }
+                )
+                s_mask.append({"step_index": i * 2 + 2, "type": "GENERIC", "content": '{"state": "STOPPED"}'})
+            write_jsonl(t_mask, s_mask)
+
+            obs_out, obs_err = invoke_hook_full(
+                "PreInvocation",
+                json.dumps({"conversationId": "c-v133-mask", "transcriptPath": t_mask, "workspacePaths": [self.tmp_dir]}).encode("utf-8"),
+                self.data_dir,
+                extra_env=mask_env,
+            )
+            self.assertEqual(obs_out, {})
+            self.assertIn("observe", obs_err)
+            self.assertIn("identical_tool_spin", obs_err)
+            obs_tripped, _, _, _ = _query_session("c-v133-mask")
+            self.assertEqual(obs_tripped, 0)
+
+            deadline_obs = time.time() + 5.0
+            while time.time() < deadline_obs and len(bark_hits) < 1:
+                time.sleep(0.05)
+            time.sleep(0.15)
+            self.assertEqual(len(bark_hits), 1, f"Expected 1 observe Bark alert, got {len(bark_hits)}")
+
+            # Step 3: Immediately afterward (within 300s cooldown) in the SAME session `c-v133-mask`,
+            #         perform 5 unchanged `read_file` attempts (#1-#2 allow + PostToolUse ok, #3-#5 deny)
+            f_mask = os.path.join(self.tmp_dir, "v133_mask_target.py")
+            with open(f_mask, "w", encoding="utf-8") as f:
+                f.write("MASK_TARGET = 1\n")
+
+            mask_decs: List[str] = []
+            for k in range(1, 6):
+                s_read = 12 + k * 2
+                tc_read = {"id": f"mro_{k}", "name": "read_file", "args": {"Path": f_mask}}
+                p_read: Dict[str, Any] = {
+                    "conversationId": "c-v133-mask",
+                    "transcriptPath": t_mask,
+                    "stepIdx": s_read,
+                    "toolCall": tc_read,
+                    "workspacePaths": [self.tmp_dir],
+                }
+                pre_r = invoke_hook_json("PreToolUse", p_read, self.data_dir, extra_env=mask_env)
+                mask_decs.append(str(pre_r["decision"]))
+                if pre_r.get("decision") == "allow":
+                    post_r = dict(p_read)
+                    post_r["output"] = "MASK_TARGET = 1\n"
+                    invoke_hook_json("PostToolUse", post_r, self.data_dir, extra_env=mask_env)
+
+            self.assertEqual(mask_decs, ["allow", "allow", "deny", "deny", "deny"])
+            _, _, _, pending_rc = _query_session("c-v133-mask")
+            self.assertEqual(pending_rc, 5)
+
+            mask_term = invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "c-v133-mask", "transcriptPath": t_mask, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+                extra_env=mask_env,
+            )
+            self.assertEqual(mask_term.get("terminationBehavior"), "terminate")
+            m_tripped, m_rule, _, _ = _query_session("c-v133-mask")
+            self.assertEqual(m_tripped, 1)
+            self.assertEqual(m_rule, "readonly_file_loop")
+
+            deadline_hard = time.time() + 5.0
+            while time.time() < deadline_hard and len(bark_hits) < 2:
+                time.sleep(0.05)
+            time.sleep(0.15)
+            self.assertEqual(
+                len(bark_hits),
+                2,
+                f"Expected observe + escalated hard-stop Bark alerts (2 total), got {len(bark_hits)}",
+            )
+        finally:
+            bark_srv.shutdown()
+            bark_srv.server_close()
+
+        # ------------------------------------------------------------------
+        # (b) Intra-`evaluate_detector_state` Candidate Priority (`enforce_rules="wakeup_loop"`)
+        # ------------------------------------------------------------------
+        intra_env = {"AGY_LOOP_GUARD_ENFORCE_RULES": "wakeup_loop"}
+        t_intra = os.path.join(self.tmp_dir, "v133_intra_priority.jsonl")
+        s_intra: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Monitor task and sync peer"}]
+        s_idx = 1
+        for i in range(31):
+            s_intra.append(
+                {
+                    "step_index": s_idx,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "manage_task", "args": {"Action": "status", "TaskId": "bg-v133"}}],
+                }
+            )
+            s_intra.append(
+                {
+                    "step_index": s_idx + 1,
+                    "type": "GENERIC",
+                    "content": f"Created At: 2026-01-15T10:00:{i:02d}Z\nCompleted At: 2026-01-15T10:00:{i:02d}Z\nTask bg-v133: running",
+                }
+            )
+            s_idx += 2
+
+        for j in range(6):
+            s_intra.append(
+                {
+                    "step_index": s_idx,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": (
+                        f"[Message] timestamp=2026-01-15T10:01:{j * 5:02d}Z sender=worker-peer-9 "
+                        f"priority=MESSAGE_PRIORITY_HIGH content=Confirmed stage {j}, please proceed with deployment verification."
+                    ),
+                }
+            )
+            s_intra.append(
+                {
+                    "step_index": s_idx + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "content": f"Replying to worker-peer-9 for stage {j}.",
+                    "tool_calls": [
+                        {
+                            "name": "send_message",
+                            "args": {
+                                "Recipient": "worker-peer-9",
+                                "Message": f"Acknowledged stage {j}, proceeding with deployment verification now.",
+                            },
+                        }
+                    ],
+                }
+            )
+            s_intra.append({"step_index": s_idx + 2, "type": "GENERIC", "content": "Delivered."})
+            s_idx += 3
+
+        write_jsonl(t_intra, s_intra)
+        intra_res = invoke_hook_json(
+            "PreInvocation",
+            {"conversationId": "c-v133-intra", "transcriptPath": t_intra},
+            self.data_dir,
+            extra_env=intra_env,
+        )
+        self.assertEqual(intra_res.get("terminationBehavior"), "terminate")
+        in_tripped, in_rule, _, _ = _query_session("c-v133-intra")
+        self.assertEqual(in_tripped, 1)
+        self.assertEqual(in_rule, "wakeup_loop")
+
+        # ------------------------------------------------------------------
+        # (c) P2 Wait Ratio (`wait_calls * 2 >= streak`)
+        # ------------------------------------------------------------------
+        enf_all = {"AGY_LOOP_GUARD_ENFORCE_RULES": "all"}
+        t_wratio = os.path.join(self.tmp_dir, "v133_wait_ratio.jsonl")
+        call_windows = [
+            ("2026-01-15T10:00:00Z", "2026-01-15T10:00:35Z"),
+            ("2026-01-15T10:00:36Z", "2026-01-15T10:00:37Z"),
+            ("2026-01-15T10:00:38Z", "2026-01-15T10:00:39Z"),
+            ("2026-01-15T10:00:40Z", "2026-01-15T10:00:41Z"),
+            ("2026-01-15T10:00:42Z", "2026-01-15T10:00:43Z"),
+        ]
+        s_wratio: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Connect runtime"}]
+        for idx_w, (ts_start, ts_end) in enumerate(call_windows):
+            s_wratio.append(
+                {
+                    "step_index": idx_w * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-wratio"}},
+                        }
+                    ],
+                }
+            )
+            s_wratio.append(
+                {
+                    "step_index": idx_w * 2 + 2,
+                    "type": "GENERIC",
+                    "content": f"Created At: {ts_start}\nCompleted At: {ts_end}\n{{\"state\": \"STOPPED\"}}",
+                }
+            )
+        write_jsonl(t_wratio, s_wratio)
+
+        wratio_res = invoke_hook_json(
+            "PreInvocation",
+            {"conversationId": "c-v133-wratio", "transcriptPath": t_wratio},
+            self.data_dir,
+            extra_env=enf_all,
+        )
+        self.assertEqual(wratio_res.get("terminationBehavior"), "terminate")
+        wr_tripped, wr_rule, wr_count, _ = _query_session("c-v133-wratio")
+        self.assertEqual(wr_tripped, 1)
+        self.assertEqual(wr_rule, "identical_tool_spin")
+        self.assertEqual(wr_count, 5)
 
 
 if __name__ == "__main__":
