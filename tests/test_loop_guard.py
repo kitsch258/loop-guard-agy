@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.1`).
+"""Comprehensive offline adversarial & regression suite for Loop Guard AGY (`v1.3.2`).
 
-Covers all v1.2.0 and v1.3.0 regression vectors plus all 11 v1.3.1 GPT & secondary audit findings:
+Covers all v1.2.0, v1.3.0, v1.3.1, and v1.3.2 audit & adversarial regression vectors:
   1. Single-spawn `hooks.json` (no `--probe`), >2 MiB `lastUserInput`, broken `python3` -> `python`
      shim fallback (Debian/Ubuntu-safe), POSIX (`sh`/`cat` isolated `PATH`) & Windows no-Python static
      JSON fallback, unified `AGY_LOOP_GUARD_DATA_DIR` (ignoring `PLUGIN_DATA`), missing `conversationId`
@@ -40,6 +40,13 @@ Covers all v1.2.0 and v1.3.0 regression vectors plus all 11 v1.3.1 GPT & seconda
      Line 1 modified at byte 101 with restored `mtime_ns`; large thresholds (`65` / `18`); 6-chunk unclosed
      code fence with ~84% odd/even boilerplate; no-`stepIdx` read aging/edit invalidation & `>8.5 MiB`
      `"content"`-first JSONL line with `"step_index"` at tail.
+ 11. v1.3.2 Tiered Enforcement, Explicit-Wait Time Awareness, Wakeup Loops, Cooldown & Wide FIFO:
+     out-of-the-box `enforce_rules` tiering (`empty_continuation,verbatim_repeat,readonly_file_loop` hard-stop
+     vs `identical_tool_spin` observe-only); explicit-wait awareness (`gh run view -> sleep 60`, `sleep 120`
+     with `max_wait_seconds` cap, timer/blocking `PENDING` checks) vs slow-thinking model negative tests;
+     agent-to-agent fuzzy ping-pong `wakeup_loop` + non-auto-unlock vs `>= 60s` scheduled timer observe-only
+     & real `BROWSER_HOST_FACTS`; 300s per-session alert cooldown; denied read no-ID non-penetration & wide
+     parallel FIFO `PostToolUse` consumption.
 """
 
 from __future__ import annotations
@@ -84,6 +91,7 @@ def clean_test_env(data_dir: str, extra_env: Optional[Dict[str, str]] = None) ->
     env = os.environ.copy()
     env.pop("AGY_LOOP_GUARD_BARK_URL", None)
     env.pop("AGY_LOOP_GUARD_WEBHOOK", None)
+    env.pop("AGY_LOOP_GUARD_ENFORCE_RULES", None)
     env.pop("PLUGIN_DATA", None)
     env["AGY_LOOP_GUARD_DATA_DIR"] = data_dir
     if extra_env:
@@ -142,6 +150,17 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _set_config(self, kv: str, extra_env: Optional[Dict[str, str]] = None) -> None:
+        subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--set", kv],
+            cwd=REPO_ROOT,
+            env=clean_test_env(self.data_dir, extra_env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=True,
+        )
 
     def _do_completed_read(
         self,
@@ -716,6 +735,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         - 75x `edit_file` (changing content) + `pytest` -> 0 false positives (no 60-cap termination)!
         - Grep/diff stdout containing `"Error:"` / `"Traceback"` with exit code 0 is NOT treated as an error!
         """
+        self._set_config("enforce_rules=all")
         same_py = os.path.join(self.tmp_dir, "same.py")
         t_same = os.path.join(self.tmp_dir, "same_write.jsonl")
         write_jsonl(t_same, [{"step_index": 0, "type": "USER_INPUT", "content": "Write same.py"}])
@@ -780,6 +800,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         - `date; ls -lh` x 8 with changing stdout clock -> allowed!
         - `manage_task(status)` x 30 rapid unchanging -> stopped, vs >= 15s intervals -> allowed!
         """
+        self._set_config("enforce_rules=all")
         # 1a. MCP `get_runtime` evolving across 8 polls -> allowed
         states = ["STARTING", "STARTING", "STARTING", "PROVISIONING", "PROVISIONING", "PROVISIONING", "RUNNING", "RUNNING"]
         t_mcp_ok = os.path.join(self.tmp_dir, "mcp_ok.jsonl")
@@ -957,8 +978,9 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         3. 16,000-byte file modified at byte 8,001 with restored `mtime_ns` is detected as changed.
         4. `dry_run=true` bypasses an already-tripped lock and logs 5th-read termination without blocking.
         5. Per-channel `alert_outbox` never sends duplicate Bark when Webhook fails + retries; recovers stale
-           `sending` rows; `mask_url` strips `admin:secret123@` credentials; v1.1 migration, GC & manifest v1.3.0.
+           `sending` rows; `mask_url` strips `admin:secret123@` credentials; v1.1 migration, GC & manifest v1.3.2.
         """
+        self._set_config("enforce_rules=all")
         # 1. 16x 350 KiB stagnant command outputs (> 5.6 MiB > 4 MiB) across incremental hook calls
         t_big_cmd = os.path.join(self.tmp_dir, "stagnant_5_6mb.jsonl")
         write_jsonl(t_big_cmd, [{"step_index": 0, "type": "USER_INPUT", "content": "Run check"}])
@@ -1167,7 +1189,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             hook_srv.shutdown()
             hook_srv.server_close()
 
-        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.1
+        # 6. Legacy v1.1 JSON migration + 7-day GC + manifest version == 1.3.2
         legacy_dir = os.path.join(self.data_dir, "sessions")
         os.makedirs(legacy_dir, exist_ok=True)
         with open(os.path.join(legacy_dir, "conv-legacy-01.json"), "w", encoding="utf-8") as f:
@@ -1191,7 +1213,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "plugin.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["version"], "1.3.1")
+        self.assertEqual(manifest["version"], "1.3.2")
         self.assertIsInstance(manifest["repository"], str)
         self.assertEqual(manifest["license"], "MIT")
 
@@ -1209,6 +1231,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
         (j) Secondary Audit P1-2: 6-chunk unclosed code fence with ~84% odd/even template boilerplate allowed.
         (k) Secondary Audit P2-1 & P2-2a: No-`stepIdx` read aging / transcript-edit clearing + `>8.5 MiB` `"content"`-first line.
         """
+        self._set_config("enforce_rules=all")
         # ------------------------------------------------------------------
         # (a) GPT High #1: No-ID failed reads + transcript-before-PostToolUse.error
         #     + out-of-order + duplicate error delivery
@@ -1611,6 +1634,7 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             repaired_cfg = json.load(f)
         self.assertIs(repaired_cfg.get("dry_run"), False)
         self.assertIs(repaired_cfg.get("enabled"), True)
+        self._set_config("enforce_rules=all")
 
         # ------------------------------------------------------------------
         # (e) GPT Med #1: /rewind + fast regrowth past old ingested_offset
@@ -2014,6 +2038,738 @@ class LoopGuardV130AuditSuite(unittest.TestCase):
             self.assertGreaterEqual(int(ing_k), 5)
         finally:
             conn_k.close()
+
+    def test_11_v132_tiered_defaults_explicit_wait_wakeup_loops_and_fifo(self) -> None:
+        """End-to-end verification of all `v1.3.2` requirements & adversarial negative tests:
+        (a) Out-of-the-box tiered `enforce_rules` default (`verbatim_repeat` & `readonly_file_loop` hard-stop,
+            `identical_tool_spin` observe-only without locking `tripped=1`).
+        (b) Explicit-wait time awareness (`gh run view -> sleep 60`, `sleep 120` with `max_wait_seconds` budget
+            cap, timer & blocking `PENDING` checks) vs slow-thinking model negative tests (45s model gap on 1s
+            stuck tool/cycle MUST still hard-terminate immediately).
+        (c) Wakeup loop detection: agent-to-agent fuzzy ping-pong (`wakeup_loop`) + non-auto-unlock on same-sig
+            wakeup vs `>= 60s` scheduled timer observe-only & real `BROWSER_HOST_FACTS` non-wiping behavior.
+        (d) 300s per-session alert cooldown suppressing duplicate Bark pushes across user-unlocked re-trips.
+        (e) Denied read no-ID non-penetration across 8 attempts (with & without `id`) + wide parallel FIFO
+            `PostToolUse` consumption (`stepIdx = 5..6`).
+        """
+        def _fmt_utc(offset_sec: int) -> str:
+            hh = 10 + (offset_sec // 3600)
+            mm = (offset_sec % 3600) // 60
+            ss = offset_sec % 60
+            return f"2026-01-15T{hh:02d}:{mm:02d}:{ss:02d}Z"
+
+        def _get_session_row(cid: str) -> Tuple[int, str]:
+            conn_q = sqlite3.connect(os.path.join(self.data_dir, "state_v13.sqlite3"))
+            try:
+                r_q = conn_q.execute(
+                    "SELECT tripped, tripped_rule FROM sessions WHERE conversation_id = ?;",
+                    (cid,),
+                ).fetchone()
+                self.assertIsNotNone(r_q, f"Missing session row for {cid}")
+                return int(r_q[0]), str(r_q[1])
+            finally:
+                conn_q.close()
+
+        # ------------------------------------------------------------------
+        # (a) Out-of-the-Box Default Tiering (`enforce_rules` unset)
+        # ------------------------------------------------------------------
+        # a.1: `verbatim_repeat` (3x identical tool-free replies) -> hard-terminates
+        t_def_vr = os.path.join(self.tmp_dir, "v132_def_vr.jsonl")
+        write_jsonl(
+            t_def_vr,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "Inspect build"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Identical tool-free reply under default tiering."},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Identical tool-free reply under default tiering."},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Identical tool-free reply under default tiering."},
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-def-vr", "transcriptPath": t_def_vr}, self.data_dir).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # a.2: `readonly_file_loop` (5x unchanged reads after 1 completed read) -> #3-#4 deny & PreInvocation terminate
+        f_def_ro = os.path.join(self.tmp_dir, "v132_def_ro.py")
+        with open(f_def_ro, "w", encoding="utf-8") as f:
+            f.write("DEFAULT_RO = 1\n")
+        ro_decs = [
+            str(self._do_completed_read("c-def-ro", f_def_ro, f"dro_{k}", k * 2)["decision"])
+            for k in range(1, 6)
+        ]
+        self.assertEqual(ro_decs, ["allow", "allow", "deny", "deny", "deny"])
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-def-ro"}, self.data_dir).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # a.3: `identical_tool_spin` (6x stuck `get_runtime` returning "STOPPED") -> observe mode!
+        t_def_obs = os.path.join(self.tmp_dir, "v132_def_obs_spin.jsonl")
+        s_def_obs: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Connect runtime"}]
+        for i in range(6):
+            s_def_obs.append(
+                {
+                    "step_index": i * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-obs"}}}],
+                }
+            )
+            s_def_obs.append({"step_index": i * 2 + 2, "type": "GENERIC", "content": '{"state": "STOPPED"}'})
+        write_jsonl(t_def_obs, s_def_obs)
+        obs_out, obs_err = invoke_hook_full(
+            "PreInvocation",
+            json.dumps({"conversationId": "c-def-obs", "transcriptPath": t_def_obs}).encode("utf-8"),
+            self.data_dir,
+        )
+        self.assertEqual(obs_out, {})
+        self.assertIn("[loop-guard-agy observe]", obs_err)
+        self.assertIn("identical_tool_spin", obs_err)
+        obs_tripped, _ = _get_session_row("c-def-obs")
+        self.assertEqual(obs_tripped, 0)
+
+        # ------------------------------------------------------------------
+        # (b) Explicit-Wait Time Awareness vs Slow-Thinking Model Negative Test
+        # ------------------------------------------------------------------
+        enf_all = {"AGY_LOOP_GUARD_ENFORCE_RULES": "all"}
+        self._set_config("enforce_rules=all", extra_env=enf_all)
+
+        # b.1: Positive wait #1 (`gh run view -> sleep 60` 2-step cycle x 12 = 12 min < 90 min) -> {}
+        t_wait_gh = os.path.join(self.tmp_dir, "v132_wait_gh_cycle.jsonl")
+        s_wait_gh: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Wait for CI workflow"}]
+        s_idx = 1
+        cur_t = 0
+        for _ in range(12):
+            s_wait_gh.append(
+                {
+                    "step_index": s_idx,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "gh run view 42"}}],
+                }
+            )
+            s_wait_gh.append(
+                {
+                    "step_index": s_idx + 1,
+                    "type": "GENERIC",
+                    "content": f"Created At: {_fmt_utc(cur_t)}\nCompleted At: {_fmt_utc(cur_t + 1)}\nCommand exited with code 0.\nstatus: in_progress",
+                }
+            )
+            s_wait_gh.append(
+                {
+                    "step_index": s_idx + 2,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "sleep 60"}}],
+                }
+            )
+            s_wait_gh.append(
+                {
+                    "step_index": s_idx + 3,
+                    "type": "GENERIC",
+                    "content": f"Created At: {_fmt_utc(cur_t + 1)}\nCompleted At: {_fmt_utc(cur_t + 61)}\nCommand exited with code 0.",
+                }
+            )
+            cur_t += 61
+            s_idx += 4
+        write_jsonl(t_wait_gh, s_wait_gh)
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-wait-gh", "transcriptPath": t_wait_gh}, self.data_dir, extra_env=enf_all),
+            {},
+        )
+
+        # b.2: Positive wait #2 (`sleep 120; test -f out/model.bin && echo done` exiting 1)
+        #      20 calls (40 min < 90 min) -> {}, then `max_wait_seconds=300` + 4 calls (480s >= 300s) -> terminate!
+        t_wait_120 = os.path.join(self.tmp_dir, "v132_wait_sleep120.jsonl")
+        s_wait_120: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Wait for model artifact"}]
+        for i in range(20):
+            s_wait_120.append(
+                {
+                    "step_index": i * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "sleep 120; test -f out/model.bin && echo done"}}],
+                }
+            )
+            s_wait_120.append(
+                {
+                    "step_index": i * 2 + 2,
+                    "type": "GENERIC",
+                    "content": f"Created At: {_fmt_utc(i * 120)}\nCompleted At: {_fmt_utc((i + 1) * 120)}\nCommand exited with code 1.",
+                }
+            )
+        write_jsonl(t_wait_120, s_wait_120)
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-wait-120-ok", "transcriptPath": t_wait_120}, self.data_dir, extra_env=enf_all),
+            {},
+        )
+
+        try:
+            self._set_config("max_wait_seconds=300", extra_env=enf_all)
+            t_wait_cap = os.path.join(self.tmp_dir, "v132_wait_cap_300.jsonl")
+            s_wait_cap: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Wait under 5m cap"}]
+            for i in range(4):
+                s_wait_cap.append(
+                    {
+                        "step_index": i * 2 + 1,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "sleep 120; test -f out/model.bin && echo done"}}],
+                    }
+                )
+                s_wait_cap.append(
+                    {
+                        "step_index": i * 2 + 2,
+                        "type": "GENERIC",
+                        "content": f"Created At: {_fmt_utc(i * 120)}\nCompleted At: {_fmt_utc((i + 1) * 120)}\nCommand exited with code 1.",
+                    }
+                )
+            write_jsonl(t_wait_cap, s_wait_cap)
+            cap_res = invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "c-wait-cap-300", "transcriptPath": t_wait_cap},
+                self.data_dir,
+                extra_env=enf_all,
+            )
+            self.assertEqual(cap_res.get("terminationBehavior"), "terminate")
+            _, cap_rule = _get_session_row("c-wait-cap-300")
+            self.assertEqual(cap_rule, "identical_tool_spin")
+        finally:
+            self._set_config("max_wait_seconds=5400", extra_env=enf_all)
+
+        # b.3: Positive wait #3 (`get_runtime` returning "PENDING" every 2 min via timer `[Message]`
+        #      AND via blocking tool duration `Completed At - Created At >= 35s`) -> {}
+        t_wait_tmr = os.path.join(self.tmp_dir, "v132_wait_timer_pending.jsonl")
+        s_wait_tmr: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Poll runtime via timer"}]
+        s_idx = 1
+        for i in range(10):
+            s_wait_tmr.append(
+                {
+                    "step_index": s_idx,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": f"[Message] timestamp=2026-01-15T10:{i * 2:02d}:00Z sender=conv/task-1 content=Timer check",
+                }
+            )
+            s_wait_tmr.append(
+                {
+                    "step_index": s_idx + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-tmr"}}}],
+                }
+            )
+            s_wait_tmr.append(
+                {
+                    "step_index": s_idx + 2,
+                    "type": "GENERIC",
+                    "content": f"Created At: 2026-01-15T10:{i * 2:02d}:01Z\nCompleted At: 2026-01-15T10:{i * 2:02d}:02Z\n{{\"state\": \"PENDING\"}}",
+                }
+            )
+            s_idx += 3
+        write_jsonl(t_wait_tmr, s_wait_tmr)
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-wait-tmr-mcp", "transcriptPath": t_wait_tmr}, self.data_dir, extra_env=enf_all),
+            {},
+        )
+
+        t_wait_blk = os.path.join(self.tmp_dir, "v132_wait_blocking_pending.jsonl")
+        s_wait_blk: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Long-poll runtime"}]
+        for i in range(8):
+            s_wait_blk.append(
+                {
+                    "step_index": i * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-blk"}}}],
+                }
+            )
+            s_wait_blk.append(
+                {
+                    "step_index": i * 2 + 2,
+                    "type": "GENERIC",
+                    "content": f"Created At: {_fmt_utc(i * 45)}\nCompleted At: {_fmt_utc((i + 1) * 45)}\n{{\"state\": \"PENDING\"}}",
+                }
+            )
+        write_jsonl(t_wait_blk, s_wait_blk)
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-wait-blk-mcp", "transcriptPath": t_wait_blk}, self.data_dir, extra_env=enf_all),
+            {},
+        )
+
+        # b.4: CRITICAL NEGATIVE TEST — Slow-thinking model (45s thinking gap between 1s fast steps)
+        #      MUST NOT receive explicit-wait exemptions!
+        t_slow_think = os.path.join(self.tmp_dir, "v132_neg_slow_think_mcp.jsonl")
+        s_slow_think: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Connect runtime"}]
+        for i in range(5):
+            st_sec = i * 46
+            s_slow_think.append(
+                {
+                    "step_index": i * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-dead"}}}],
+                }
+            )
+            s_slow_think.append(
+                {
+                    "step_index": i * 2 + 2,
+                    "type": "GENERIC",
+                    "content": f"Created At: {_fmt_utc(st_sec)}\nCompleted At: {_fmt_utc(st_sec + 1)}\nSTOPPED: quota_exceeded",
+                }
+            )
+        write_jsonl(t_slow_think, s_slow_think)
+        neg_mcp_res = invoke_hook_json(
+            "PreInvocation",
+            {"conversationId": "c-neg-slow-mcp", "transcriptPath": t_slow_think},
+            self.data_dir,
+            extra_env=enf_all,
+        )
+        self.assertEqual(neg_mcp_res.get("terminationBehavior"), "terminate")
+        _, neg_mcp_rule = _get_session_row("c-neg-slow-mcp")
+        self.assertEqual(neg_mcp_rule, "identical_tool_spin")
+
+        t_slow_cyc = os.path.join(self.tmp_dir, "v132_neg_slow_think_cycle.jsonl")
+        s_slow_cyc: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Diagnose services"}]
+        s_idx = 1
+        call_n = 0
+        for _ in range(4):
+            for cmd_s, out_s in (("python cmd_a.py", "err_a"), ("python cmd_b.py", "err_b")):
+                t_start = call_n * 46
+                s_slow_cyc.append(
+                    {
+                        "step_index": s_idx,
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd_s}}],
+                    }
+                )
+                s_slow_cyc.append(
+                    {
+                        "step_index": s_idx + 1,
+                        "type": "GENERIC",
+                        "content": f"Created At: {_fmt_utc(t_start)}\nCompleted At: {_fmt_utc(t_start + 1)}\nCommand exited with code 1.\n{out_s}",
+                    }
+                )
+                call_n += 1
+                s_idx += 2
+        write_jsonl(t_slow_cyc, s_slow_cyc)
+        neg_cyc_res = invoke_hook_json(
+            "PreInvocation",
+            {"conversationId": "c-neg-slow-cyc", "transcriptPath": t_slow_cyc},
+            self.data_dir,
+            extra_env=enf_all,
+        )
+        self.assertEqual(neg_cyc_res.get("terminationBehavior"), "terminate")
+        _, neg_cyc_rule = _get_session_row("c-neg-slow-cyc")
+        self.assertEqual(neg_cyc_rule, "tool_cycle_spin")
+
+        # ------------------------------------------------------------------
+        # (c) Wakeup Loop Detection: Agent-to-Agent Fuzzy Ping-Pong vs >=60s Timer & BROWSER_HOST_FACTS
+        # ------------------------------------------------------------------
+        # c.1: Agent-to-agent fuzzy ping-pong (>= 0.78 similarity) x 6 rounds -> terminate (`wakeup_loop`)
+        t_wpp = os.path.join(self.tmp_dir, "v132_wakeup_pingpong.jsonl")
+        s_wpp: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Coordinate deployment"}]
+        s_idx = 1
+        for i in range(6):
+            s_wpp.append(
+                {
+                    "step_index": s_idx,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": (
+                        f"[Message] timestamp=2026-01-15T10:00:{i * 5:02d}Z sender=worker-peer-1 "
+                        f"priority=MESSAGE_PRIORITY_HIGH content=Confirmed stage {i}, please proceed with deployment verification."
+                    ),
+                }
+            )
+            s_wpp.append(
+                {
+                    "step_index": s_idx + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "content": f"Replying to worker-peer-1 for stage {i}.",
+                    "tool_calls": [
+                        {
+                            "name": "send_message",
+                            "args": {
+                                "Recipient": "worker-peer-1",
+                                "Message": f"Acknowledged stage {i}, proceeding with deployment verification now.",
+                            },
+                        }
+                    ],
+                }
+            )
+            s_wpp.append({"step_index": s_idx + 2, "type": "GENERIC", "content": "Delivered."})
+            s_idx += 3
+        write_jsonl(t_wpp, s_wpp)
+        wpp_res = invoke_hook_json(
+            "PreInvocation",
+            {"conversationId": "c-wakeup-pp", "transcriptPath": t_wpp},
+            self.data_dir,
+            extra_env=enf_all,
+        )
+        self.assertEqual(wpp_res.get("terminationBehavior"), "terminate")
+        _, wpp_rule = _get_session_row("c-wakeup-pp")
+        self.assertEqual(wpp_rule, "wakeup_loop")
+
+        # c.2: Same-signature wakeup does NOT auto-unlock `wakeup_loop` (stays locked until real USER_INPUT!)
+        append_jsonl(
+            t_wpp,
+            [
+                {
+                    "step_index": s_idx,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": (
+                        "[Message] timestamp=2026-01-15T10:00:30Z sender=worker-peer-1 "
+                        "priority=MESSAGE_PRIORITY_HIGH content=Confirmed stage 6, please proceed with deployment verification."
+                    ),
+                }
+            ],
+        )
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "c-wakeup-pp", "transcriptPath": t_wpp},
+                self.data_dir,
+                extra_env=enf_all,
+            ).get("terminationBehavior"),
+            "terminate",
+        )
+        append_jsonl(
+            t_wpp,
+            [{"step_index": s_idx + 1, "type": "USER_INPUT", "content": "Stop peer sync and summarize"}],
+        )
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "c-wakeup-pp", "transcriptPath": t_wpp, "lastUserInput": "Stop peer sync and summarize"},
+                self.data_dir,
+                extra_env=enf_all,
+            ),
+            {},
+        )
+
+        # c.3: `>= 60s` Scheduled Timer (`sender=sess/task-9`, 5-minute intervals = 300s >= 60s)
+        #      Even under `AGY_LOOP_GUARD_ENFORCE_RULES="all"`, returns `{}` (observe-only) & logs observe/wakeup_loop!
+        t_sched = os.path.join(self.tmp_dir, "v132_sched_timer_5m.jsonl")
+        s_sched: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Check GPU slot every 5m"}]
+        for i in range(8):
+            s_sched.append(
+                {
+                    "step_index": i * 2 + 1,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": f"[Message] timestamp=2026-01-15T10:{i * 5:02d}:00Z sender=sess/task-9 content=Check GPU slot",
+                }
+            )
+            s_sched.append(
+                {
+                    "step_index": i * 2 + 2,
+                    "type": "PLANNER_RESPONSE",
+                    "content": "No GPU slot available yet, waiting for next check.",
+                }
+            )
+        write_jsonl(t_sched, s_sched)
+        sched_out, sched_err = invoke_hook_full(
+            "PreInvocation",
+            json.dumps({"conversationId": "c-sched-5m", "transcriptPath": t_sched}).encode("utf-8"),
+            self.data_dir,
+            extra_env=enf_all,
+        )
+        self.assertEqual(sched_out, {})
+        self.assertIn("observe", sched_err)
+        self.assertIn("wakeup_loop", sched_err)
+
+        # c.4: Real `BROWSER_HOST_FACTS` host format:
+        #      - 6 rounds + distinct browser summaries -> {} (grants empty_continuation credit)
+        #      - 5 stuck `get_runtime` calls with `BROWSER_HOST_FACTS` injected between them -> STILL terminates!
+        bhf_summaries = [
+            "Alpha login form rendered cleanly with autofocus active.",
+            "Bravo metrics chart plotted twelve regional revenue bars.",
+            "Charlie modal dialog displayed CSV download checkboxes.",
+            "Delta settings panel verified HTTPS callback reachable.",
+            "Echo audit table filtered down to three admin events.",
+            "Foxtrot signout button cleared cookies and closed tab.",
+        ]
+        t_bhf_ok = os.path.join(self.tmp_dir, "v132_bhf_distinct_ok.jsonl")
+        s_bhf_ok: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Audit web flow"}]
+        for i, summary_txt in enumerate(bhf_summaries):
+            s_bhf_ok.append(
+                {
+                    "step_index": i * 2 + 1,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": f"[Message] timestamp=2026-01-15T10:0{i}:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=[BROWSER_HOST_FACTS subagent=b1 visited=https://example.com]",
+                }
+            )
+            s_bhf_ok.append({"step_index": i * 2 + 2, "type": "PLANNER_RESPONSE", "content": summary_txt})
+        write_jsonl(t_bhf_ok, s_bhf_ok)
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-bhf-ok", "transcriptPath": t_bhf_ok}, self.data_dir, extra_env=enf_all),
+            {},
+        )
+
+        t_bhf_stag = os.path.join(self.tmp_dir, "v132_bhf_stagnant_mcp.jsonl")
+        s_bhf_stag: List[Dict[str, Any]] = [{"step_index": 0, "type": "USER_INPUT", "content": "Connect runtime during browse"}]
+        s_idx = 1
+        for i in range(5):
+            s_bhf_stag.append(
+                {
+                    "step_index": s_idx,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "colab", "ToolName": "get_runtime", "Arguments": {"id": "rt-bhf"}}}],
+                }
+            )
+            s_bhf_stag.append({"step_index": s_idx + 1, "type": "GENERIC", "content": '{"state": "STOPPED"}'})
+            s_idx += 2
+            if i < 4:
+                s_bhf_stag.append(
+                    {
+                        "step_index": s_idx,
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"[Message] timestamp=2026-01-15T10:0{i}:15Z sender=system priority=MESSAGE_PRIORITY_LOW content=[BROWSER_HOST_FACTS subagent=b1 visited=https://example.com]",
+                    }
+                )
+                s_idx += 1
+        write_jsonl(t_bhf_stag, s_bhf_stag)
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-bhf-stag", "transcriptPath": t_bhf_stag}, self.data_dir, extra_env=enf_all).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # ------------------------------------------------------------------
+        # (d) 300s Per-Session Alert Cooldown
+        # ------------------------------------------------------------------
+        cd_bark_hits: List[Dict[str, Any]] = []
+
+        class CooldownBarkHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ln = int(self.headers.get("Content-Length", "0"))
+                cd_bark_hits.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"code":200}')
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        cd_srv = http.server.HTTPServer(("127.0.0.1", 0), CooldownBarkHandler)
+        threading.Thread(target=cd_srv.serve_forever, daemon=True).start()
+        try:
+            self._set_config("alert_cooldown_sec=300", extra_env=enf_all)
+            cd_env = {
+                "AGY_LOOP_GUARD_ENFORCE_RULES": "all",
+                "AGY_LOOP_GUARD_BARK_URL": f"http://127.0.0.1:{cd_srv.server_port}/CD_TOK",
+            }
+            t_cd = os.path.join(self.tmp_dir, "v132_cooldown_session.jsonl")
+            write_jsonl(
+                t_cd,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "content": "First cooldown prompt"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Repeated cooldown paragraph first trip 1."},
+                    {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Repeated cooldown paragraph first trip 2."},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Repeated cooldown paragraph first trip 3."},
+                ],
+            )
+            res_cd1 = invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "conv-cd-1", "transcriptPath": t_cd, "lastUserInput": "First cooldown prompt"},
+                self.data_dir,
+                extra_env=cd_env,
+            )
+            self.assertEqual(res_cd1.get("terminationBehavior"), "terminate")
+            deadline_cd = time.time() + 5.0
+            while time.time() < deadline_cd and len(cd_bark_hits) < 1:
+                time.sleep(0.05)
+            self.assertEqual(len(cd_bark_hits), 1)
+
+            # Unlock via new USER_INPUT (NOT --reset!) and trip `conv-cd-1` a 2nd time immediately within 300s
+            append_jsonl(
+                t_cd,
+                [
+                    {"step_index": 4, "type": "USER_INPUT", "content": "Second cooldown prompt"},
+                    {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "Repeated cooldown paragraph second trip 1."},
+                    {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "Repeated cooldown paragraph second trip 2."},
+                    {"step_index": 7, "type": "PLANNER_RESPONSE", "content": "Repeated cooldown paragraph second trip 3."},
+                ],
+            )
+            res_cd2 = invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "conv-cd-1", "transcriptPath": t_cd, "lastUserInput": "Second cooldown prompt"},
+                self.data_dir,
+                extra_env=cd_env,
+            )
+            self.assertEqual(res_cd2.get("terminationBehavior"), "terminate")
+            time.sleep(0.65)
+            self.assertEqual(len(cd_bark_hits), 1, f"Cooldown failed: expected 1 Bark push, got {len(cd_bark_hits)}")
+        finally:
+            cd_srv.shutdown()
+            cd_srv.server_close()
+
+        # ------------------------------------------------------------------
+        # (e) Denied Read No-ID Non-Penetration + Wide Parallel FIFO PostToolUse Matching
+        # ------------------------------------------------------------------
+        # e.1: 8 `read_file` attempts on `f_den_8` (WITHOUT `id` after transcript-inferred completions #1 & #2,
+        #      AND WITH `id`) where denied attempts #3..#8 each receive `PostToolUse` `"error": "hook denied tool execution"`!
+        f_den_8 = os.path.join(self.tmp_dir, "f_den_8.py")
+        with open(f_den_8, "w", encoding="utf-8") as f:
+            f.write("DENIED_EIGHT = 8\n")
+
+        # e.1a: WITHOUT `id` after transcript-inferred completions #1 & #2
+        t_den_noid = os.path.join(self.tmp_dir, "v132_den8_noid.jsonl")
+        write_jsonl(t_den_noid, [{"step_index": 0, "type": "USER_INPUT", "content": "Read f_den_8"}])
+        tc_den_noid = {"name": "read_file", "args": {"Path": f_den_8}}
+
+        for comp_i in (1, 2):
+            s_pl = comp_i * 2 - 1
+            s_gn = comp_i * 2
+            pre_ok = invoke_hook_json(
+                "PreToolUse",
+                {"conversationId": "c-den8-noid", "transcriptPath": t_den_noid, "stepIdx": s_pl, "toolCall": tc_den_noid, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+                extra_env=enf_all,
+            )
+            self.assertEqual(pre_ok["decision"], "allow")
+            append_jsonl(
+                t_den_noid,
+                [
+                    {"step_index": s_pl, "type": "PLANNER_RESPONSE", "tool_calls": [tc_den_noid]},
+                    {"step_index": s_gn, "type": "GENERIC", "content": "DENIED_EIGHT = 8\n"},
+                ],
+            )
+            invoke_hook_json(
+                "PostInvocation",
+                {"conversationId": "c-den8-noid", "transcriptPath": t_den_noid, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+                extra_env=enf_all,
+            )
+
+        for att in range(3, 9):
+            s_att = att * 2 - 1
+            pre_d = invoke_hook_json(
+                "PreToolUse",
+                {"conversationId": "c-den8-noid", "transcriptPath": t_den_noid, "stepIdx": s_att, "toolCall": tc_den_noid, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+                extra_env=enf_all,
+            )
+            self.assertEqual(pre_d["decision"], "deny", f"No-ID attempt #{att} failed to deny: {pre_d}")
+            self.assertIn(f"#{att}", str(pre_d.get("reason", "")), f"Reason did not increment to #{att}: {pre_d}")
+            # Deliver PostToolUse denial error (testing both same stepIdx and +1 shifted stepIdx)
+            post_s = s_att if (att % 2 == 1) else (s_att + 1)
+            invoke_hook_json(
+                "PostToolUse",
+                {
+                    "conversationId": "c-den8-noid",
+                    "transcriptPath": t_den_noid,
+                    "stepIdx": post_s,
+                    "error": "hook denied tool execution",
+                    "toolCall": tc_den_noid,
+                    "workspacePaths": [self.tmp_dir],
+                },
+                self.data_dir,
+                extra_env=enf_all,
+            )
+
+        conn_e1 = sqlite3.connect(os.path.join(self.data_dir, "state_v13.sqlite3"))
+        try:
+            outcomes_noid = [
+                str(r[0])
+                for r in conn_e1.execute(
+                    "SELECT outcome FROM read_events WHERE conversation_id = ? ORDER BY seq_num ASC;",
+                    ("c-den8-noid",),
+                ).fetchall()
+            ]
+            self.assertEqual(outcomes_noid, ["completed", "completed"] + ["denied"] * 6)
+        finally:
+            conn_e1.close()
+
+        self.assertEqual(
+            invoke_hook_json(
+                "PreInvocation",
+                {"conversationId": "c-den8-noid", "transcriptPath": t_den_noid, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+                extra_env=enf_all,
+            ).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # e.1b: WITH `id` across 8 attempts where #3..#8 receive PostToolUse `"error": "hook denied tool execution"`
+        for att in range(1, 9):
+            tc_with_id = {"id": f"den_id_{att}", "name": "read_file", "args": {"Path": f_den_8}}
+            pre_id = invoke_hook_json(
+                "PreToolUse",
+                {"conversationId": "c-den8-id", "stepIdx": att * 2, "toolCall": tc_with_id, "workspacePaths": [self.tmp_dir]},
+                self.data_dir,
+                extra_env=enf_all,
+            )
+            if att <= 2:
+                self.assertEqual(pre_id["decision"], "allow")
+                invoke_hook_json(
+                    "PostToolUse",
+                    {"conversationId": "c-den8-id", "stepIdx": att * 2, "output": "DENIED_EIGHT = 8\n", "toolCall": tc_with_id, "workspacePaths": [self.tmp_dir]},
+                    self.data_dir,
+                    extra_env=enf_all,
+                )
+            else:
+                self.assertEqual(pre_id["decision"], "deny")
+                self.assertIn(f"#{att}", str(pre_id.get("reason", "")))
+                invoke_hook_json(
+                    "PostToolUse",
+                    {
+                        "conversationId": "c-den8-id",
+                        "stepIdx": att * 2,
+                        "error": "hook denied tool execution",
+                        "toolCall": tc_with_id,
+                        "workspacePaths": [self.tmp_dir],
+                    },
+                    self.data_dir,
+                    extra_env=enf_all,
+                )
+
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-den8-id", "workspacePaths": [self.tmp_dir]}, self.data_dir, extra_env=enf_all).get("terminationBehavior"),
+            "terminate",
+        )
+
+        # e.2: Wide Parallel FIFO `PostToolUse` Matching (`step_index=1` with 5 parallel no-ID calls,
+        #      including two identical `run_command("echo check")` at `stepIdx=5` -> "out_A" and `stepIdx=6` -> "out_B")
+        parallel_5_calls = [
+            {"name": "run_command", "args": {"CommandLine": "echo prep_1"}},
+            {"name": "run_command", "args": {"CommandLine": "echo prep_2"}},
+            {"name": "run_command", "args": {"CommandLine": "echo prep_3"}},
+            {"name": "run_command", "args": {"CommandLine": "echo check"}},
+            {"name": "run_command", "args": {"CommandLine": "echo check"}},
+        ]
+        parallel_5_outputs = ["prep_1", "prep_2", "prep_3", "out_A", "out_B"]
+
+        for idx_p, (tc_p, out_p) in enumerate(zip(parallel_5_calls, parallel_5_outputs), start=2):
+            invoke_hook_json(
+                "PostToolUse",
+                {
+                    "conversationId": "c-fifo-wide",
+                    "stepIdx": idx_p,
+                    "output": out_p,
+                    "toolCall": tc_p,
+                },
+                self.data_dir,
+                extra_env=enf_all,
+            )
+
+        t_fifo = os.path.join(self.tmp_dir, "v132_wide_parallel_fifo.jsonl")
+        s_fifo: List[Dict[str, Any]] = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "Run 5 parallel commands"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": parallel_5_calls},
+        ]
+        for idx_p, out_p in enumerate(parallel_5_outputs, start=2):
+            s_fifo.append({"step_index": idx_p, "type": "GENERIC", "content": out_p})
+        s_fifo.append({"step_index": 7, "type": "PLANNER_RESPONSE", "content": "All five parallel commands finished."})
+        write_jsonl(t_fifo, s_fifo)
+
+        self.assertEqual(
+            invoke_hook_json("PreInvocation", {"conversationId": "c-fifo-wide", "transcriptPath": t_fifo}, self.data_dir, extra_env=enf_all),
+            {},
+        )
+        conn_e2 = sqlite3.connect(os.path.join(self.data_dir, "state_v13.sqlite3"))
+        try:
+            det_fifo = json.loads(
+                str(
+                    conn_e2.execute(
+                        "SELECT detector_state_json FROM sessions WHERE conversation_id = ?;",
+                        ("c-fifo-wide",),
+                    ).fetchone()[0]
+                )
+            )
+            self.assertEqual(det_fifo.get("unconsumed_posttool_events"), [])
+            self.assertEqual(det_fifo.get("stagnant_tool_seq"), [])
+        finally:
+            conn_e2.close()
 
 
 if __name__ == "__main__":
