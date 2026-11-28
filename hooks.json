@@ -1,0 +1,31 @@
+{
+  "loop-guard-agy": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "read_file|view_file|view_file_outline|view_code_item",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/loop_guard.py || python ./scripts/loop_guard.py || py -3 ./scripts/loop_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/loop_guard.py || python ./scripts/loop_guard.py || py -3 ./scripts/loop_guard.py",
+        "timeout": 10
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/loop_guard.py || python ./scripts/loop_guard.py || py -3 ./scripts/loop_guard.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

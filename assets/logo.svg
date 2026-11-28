@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="shieldGrad" x1="36" y1="28" x2="220" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF5F56"/>
+      <stop offset="55%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#9F1239"/>
+    </linearGradient>
+    <linearGradient id="boltGrad" x1="100" y1="74" x2="156" y2="184" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="100%" stop-color="#FDE68A"/>
+    </linearGradient>
+  </defs>
+  <!-- 10%+ outer margin preserved (bounds: 28..228) -->
+  <path d="M128 28L208 60V122C208 173.5 173.8 213.6 128 228C82.2 213.6 48 173.5 48 122V60L128 28Z" fill="url(#shieldGrad)" stroke="#FDA4AF" stroke-width="6" stroke-linejoin="round"/>
+  <!-- Broken infinity / loop arc -->
+  <path d="M95 148C81.7 148 71 137.3 71 124C71 110.7 81.7 100 95 100C106.2 100 114.5 107.4 121 117" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round"/>
+  <path d="M161 100C174.3 100 185 110.7 185 124C185 137.3 174.3 148 161 148C149.8 148 141.5 140.6 135 131" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round" stroke-dasharray="185"/>
+  <!-- Circuit breaker slash / lightning cut -->
+  <path d="M137 74L111 126H143L119 182" stroke="url(#boltGrad)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
