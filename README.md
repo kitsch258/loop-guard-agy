@@ -4,7 +4,11 @@
 
 A lifecycle hook plugin for Google Antigravity (Desktop, CLI, Web `remote-control`, and IDE extensions) that detects and stops repetitive execution loops per conversation.
 
-Implemented with the Python 3 standard library (`sqlite3`, `json`, `difflib`, `urllib` — no third-party packages). During normal execution, `PreToolUse` returns `{"decision": "allow"}` and `PostToolUse` / `PreInvocation` / `PostInvocation` return `{}` without injecting messages into the conversation context.
+Implemented with the Python `>= 3.8` standard library (`sqlite3`, `json`, `difflib`, `hashlib`, `urllib` — no third-party packages). During normal execution, `PreToolUse` returns `{"decision": "allow"}` and `PostToolUse` / `PreInvocation` / `PostInvocation` return `{}` without injecting messages into the conversation context.
+
+## Requirements
+
+- Python `>= 3.8` (`python3`, `python`, or `py -3` on PATH; falls back to static allow/empty JSON if no interpreter is present)
 
 ## Installation
 
@@ -35,22 +39,22 @@ Manage its enabled state under **Customizations → Installed** in Antigravity D
 
 ## How It Works
 
-Each hook entry in `hooks.json` binds `--hook-event` explicitly (`PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`) with static JSON fallbacks and stores per-session state in a local SQLite database (version-gated `WAL` or `DELETE` journal + `BEGIN IMMEDIATE`):
+Each hook entry in `hooks.json` spawns Python once with `--hook-event` (`PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`), performs incremental `transcript.jsonl` byte-offset ingestion and file hashing outside SQLite write locks, and stores per-session state in `~/.gemini/antigravity/plugin_data/loop-guard-agy/state_v13.sqlite3`:
 
 | Condition | Default Rule | Action |
 | :--- | :--- | :--- |
-| **Repeated text output** | `3` consecutive non-progressing replies with `>= 78%` multi-window (`head`/`mid`/`tail`) similarity (or `4` identical short replies) | Terminates the current turn (`PreInvocation` / `PostInvocation`) |
-| **Unprompted self-continuation** | `5` consecutive substantive-tool-free replies without new user input or async task wakeups (`8` when continuing an unclosed ```` ``` ```` / `~~~` code fence or `output_tokens >= 7000`) | Terminates the current turn |
-| **Unchanged file-slice re-reads** | Idempotent `PreToolUse` count of the same `(path, line range, ByteOffset, mtime_ns, size, content sample)` since the last confirmed write to that path, `CHECKPOINT`, `/rewind`, or `USER_INPUT` | **3rd–4th read**: `PreToolUse` returns `deny` with a hint to paginate or advance;<br>**5th read**: `PreInvocation` verifies the file is still unchanged on disk and terminates the turn |
-| **Stagnant tool / command loops** | `5` consecutive identical non-read tool calls (`15` for stagnant identical commands with unchanging/error output; `60` total single-turn polling budget) or `4` stagnant two/three-step cycles | Terminates the current turn |
-| **Post-termination re-entry** | Repeated invocations on a turn already marked terminated | Blocks locally until a new user message, `/rewind`, or `--reset` occurs |
+| **Repeated text output (tool-free)** | `3` consecutive substantive-tool-free replies with `>= 78%` multi-window similarity, `4` identical short replies, or `3` cycles (`6` turns) of alternating `A -> B` ping-pong | Terminates the current turn (`PreInvocation` / `PostInvocation`) |
+| **Unprompted self-continuation** | `5` unjustified substantive-tool-free replies without new user input or async wakeups (`8` total safety budget when continuing an unclosed ```` ``` ```` / `~~~` code fence or `output_tokens >= 7000`) | Terminates the current turn |
+| **Unchanged file-slice re-reads** | Four-state ledger (`inflight`, `completed`, `errored`, `denied`) tracking the same `(path, line range, ByteOffset, version SHA-1)` within a `40`-step sliding window once `>= 1` read has completed | **3rd–4th read**: `PreToolUse` returns `deny` advising a new range or next step;<br>**5th read**: `PreInvocation` re-verifies `read_events` and live disk SHA-1, then terminates the turn |
+| **Stagnant tool / command / overwrite loops** | `5` consecutive unchanging MCP/other tool calls or same-content file overwrites, `15` consecutive unchanging/erroring identical shell commands, `30` rapid unchanging status polls (`< 15s` gap), or `4` stagnant 2/3-step tool cycles | Terminates the current turn |
+| **Post-termination re-entry** | Zero-step-growth retries on an already-stopped turn | Blocks locally; unlocks automatically on new user input, checkpoint, async `[Message]` / `BROWSER_HOST_FACTS` wakeup, `/rewind`, or `invocationNum == 0` with incremented `initialNumSteps` |
 
 ### False-Positive Safeguards
 
-- **Progress priority**: Confirmed file edits, commands producing evolving outputs, and deduplicated async subagent/task wakeups reset repetition streaks—so iterative `edit → test` workflows and repeated status boilerplate alongside distinct edits do not trigger false stops.
-- **Disk version & content fingerprint**: Re-reading a file modified externally on disk (detected via `mtime_ns`, `size`, or bounded content sample—even across same-size edits) produces a new version key, and un-stat-able paths fail open.
-- **Pagination (`ByteOffset` / line ranges)**: Progressive file slices produce distinct signatures.
-- **Non-blocking alerts**: Optional Bark/webhook notifications are dispatched in a detached background process after the hook has already flushed its JSON response, with anonymized session hashes by default.
+- **Tool-call & progress isolation**: Turns invoking substantive tools (such as paginated `read_file`, multi-directory commands, MCP polling, or `edit_file`) never feed text-similarity counters. Confirmed content-changing writes, commands/MCP calls with changing output, and first reads of new slices clear repetition windows; iterative `edit -> test` loops and evolving training logs run without a hard call cap.
+- **Completion-verified sliding read window**: Concurrent `PreToolUse` calls before `PostToolUse` completes (`completed == 0`) and failed reads (`error` in `PostToolUse`) do not trigger denials, and re-reading a file beyond `read_window_steps` (`40` steps) is allowed.
+- **Exact content SHA-1**: Full reads of files `<= 4 MiB` hash the entire file and partial reads hash the requested line or `ByteOffset` window, catching in-place edits even when `mtime_ns` is preserved.
+- **Non-blocking per-channel outbox**: Optional Bark and webhook notifications are stored as independent `(trip_id, channel)` rows and delivered by a detached background worker with credential-masked CLI output and anonymized session hashes by default.
 
 ## Configuration
 
@@ -61,11 +65,11 @@ python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --selftest
 # Show current configuration and session state
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --status
 
-# Adjust thresholds or enable dry-run observation mode
-python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set max_empty_continuations=5
+# Adjust thresholds or enable pure exit-layer dry-run mode
+python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set read_window_steps=40
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set dry_run=false
 
-# Optional: configure Bark or generic JSON webhook alerts (URLs are masked in CLI output;
+# Optional: configure Bark or generic JSON webhook alerts (credentials/paths masked in CLI output;
 # outbound payloads omit file paths unless include_details_in_alerts=true)
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set bark_url=https://api.day.app/YOUR_KEY
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set webhook_url=https://example.com/webhook
@@ -74,7 +78,7 @@ python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set webh
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --reset all
 ```
 
-*(On Windows, use `python` or `py -3`. Runtime environment variables `AGY_LOOP_GUARD_BARK_URL` and `AGY_LOOP_GUARD_WEBHOOK` override disk settings without writing secrets to disk.)*
+*(On Windows, use `python` or `py -3`. `AGY_LOOP_GUARD_BARK_URL` and `AGY_LOOP_GUARD_WEBHOOK` override notification endpoints in memory without writing secrets to disk; `AGY_LOOP_GUARD_DATA_DIR` overrides the state directory.)*
 
 ## Tests
 

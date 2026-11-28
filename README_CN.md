@@ -4,7 +4,11 @@
 
 适用于 Google Antigravity（Desktop 桌面端、`agy` CLI、Web `remote-control` 及 IDE 扩展）的防死循环插件，按单会话粒度检测并中止异常重复调用。
 
-仅使用 Python 3 标准库实现（基于内置 `sqlite3` 事务存储状态，自动规避 SQLite 3.50.4 等版本的 WAL-reset 缺陷，无第三方依赖）。正常执行期间，`PreToolUse` 返回 `{"decision": "allow"}`，`PostToolUse` / `PreInvocation` / `PostInvocation` 返回 `{}`，不向对话上下文注入多余信息；仅在满足循环判定条件时介入当前会话。
+仅使用 Python `>= 3.8` 标准库实现（基于内置 `sqlite3` 事务存储状态，自动规避 SQLite 3.50.4 等版本的 WAL-reset 缺陷，无第三方依赖）。正常执行期间，`PreToolUse` 返回 `{"decision": "allow"}`，`PostToolUse` / `PreInvocation` / `PostInvocation` 返回 `{}`，不向对话上下文注入多余信息；仅在满足循环判定条件时介入当前会话。
+
+## 环境要求
+
+- Python `>= 3.8`（PATH 中存在 `python3`、`python` 或 `py -3` 即可；解释器缺失时自动回退至静态放行 JSON）
 
 ## 安装
 
@@ -35,22 +39,22 @@ git clone https://github.com/kitsch258/loop-guard-agy.git ~/.gemini/config/plugi
 
 ## 检测规则
 
-`hooks.json` 为四个钩子显式绑定 `--hook-event`（`PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`）并附带静态 JSON 兜底文件，通过 SQLite 事务记录读调用幂等账本、校验工具完成状态并分析当前会话 `transcript.jsonl`：
+`hooks.json` 为四个钩子单次启动 Python 并绑定 `--hook-event`（`PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`），在 SQLite 写锁外执行 `transcript.jsonl` 字节偏移增量解析与文件 SHA-1 计算，并将状态统一存储于 `~/.gemini/antigravity/plugin_data/loop-guard-agy/state_v13.sqlite3`：
 
 | 场景 | 默认条件 | 处理方式 |
 | :--- | :--- | :--- |
-| **无进展重复文本输出** | 无实质进展时连续 `3` 次回复多窗口（首/中/尾）相似度 `>= 78%`（或连续 `4` 次相同短回复） | 终止当前轮次（`terminate`） |
-| **无工具连续自续写** | 无新用户消息及后台唤醒时，连续 `5` 次无实质工具调用的纯文本回复（若前一条含未闭合 ```` ``` ```` / `~~~` 围栏或 `output_tokens >= 7000`，上限放宽至 `8` 次） | 终止当前轮次 |
-| **重复读取未修改文件区间** | 自上次确认写入该文件、`CHECKPOINT`、`/rewind` 或 `USER_INPUT` 以来，`PreToolUse` 累计读取同一 `(路径, 起止行, ByteOffset, mtime_ns, size, 内容采样)` | **第 3–4 次**：`PreToolUse` 返回 `deny` 提示修改翻页参数或推进下一步；<br>**第 5 次**：`PreInvocation` 复核磁盘文件仍未变化后终止当前轮次 |
-| **停滞的工具或命令循环** | 无进展时同一非读工具连续调用 `5` 次（输出不变或报错的停滞命令为 `15` 次；输出持续变化的轮询命令单轮总预算为 `60` 次），或停滞的 2–3 步短周期循环 `4` 轮 | 终止当前轮次 |
-| **终止后异常重入** | 当前轮次已被终止后在无新用户消息的情况下重复触发调用 | 本地直接拦截，发送新消息、执行 `/rewind` 或 `--reset` 后自动解除 |
+| **无工具重复文本输出** | 无实质工具调用的轮次中，连续 `3` 次回复多窗口相似度 `>= 78%`、连续 `4` 次相同短回复，或交替 `A -> B` 往复 `3` 轮（`6` 次） | 终止当前轮次（`terminate`） |
+| **无工具连续自续写** | 无新用户消息及后台唤醒时，累计 `5` 次无正当续写理由的纯文本回复（正当延续未闭合 ```` ``` ```` / `~~~` 围栏或 `output_tokens >= 7000` 时安全总预算为 `8` 次） | 终止当前轮次 |
+| **重复读取未修改文件区间** | 四态读账本（`inflight`、`completed`、`errored`、`denied`）在最近 `40` 步滑动窗口内且至少已有 `1` 次读取成功完成的前提下，重复请求同一未修改 `(路径, 行区间, ByteOffset, 内容 SHA-1)` | **第 3–4 次**：`PreToolUse` 返回 `deny` 提示传入新区间或推进下一步；<br>**第 5 次**：`PreInvocation` 复核账本与磁盘实时 SHA-1 后终止当前轮次 |
+| **停滞的工具、命令或同内容覆写** | 输出未变化的 MCP/常规工具或磁盘内容未变化的重复写文件达 `5` 次、输出不变或非零退出的相同命令达 `15` 次、高频（间隔 `< 15s`）且输出不变的状态轮询达 `30` 次，或停滞的 2–3 步工具循环达 `4` 轮 | 终止当前轮次 |
+| **终止后异常重入** | 已中止轮次在轨迹步数未增长时的重复重入调用 | 本地直接拦截；收到新用户消息、`CHECKPOINT`、`[Message]` / `BROWSER_HOST_FACTS` 异步唤醒、执行 `/rewind`，或新轮次 `invocationNum == 0` 且 `initialNumSteps` 增长时自动解锁 |
 
 ### 防误判机制
 
-- **实质进展优先**：已确认成功的文件编辑、输出内容持续变化的轮询命令（如实时变化的 `nvidia-smi` 或 `git status`）、以及去重后的子代理/后台任务唤醒均会重置重复计数；不同编辑步骤附带相同的进度短句不会误判为复读。
-- **磁盘版本与内容采样校验**：通过 `(mtime_ns, size)` 与有界文件头尾内容采样共同标识文件版本（即使外部工具做了同大小且保留时间戳的修改也能识别）；目标路径无法 `stat` 时默认放行。
-- **翻页读取识别（`ByteOffset` / 行号）**：按页分段读取大文件生成不同区间签名。
-- **后台异步通知与脱敏**：可选的 Bark / Webhook 通知在主进程输出终止 JSON 后交由独立后台子进程投递（带总时长硬上限，绝不阻塞 Hook 响应）；默认仅外发匿名会话摘要、规则名与次数，不包含本地文件名。
+- **工具轮次隔离与实质进展优先**：包含实质工具调用的轮次（如分段翻页 `read_file`、跨目录命令检查、MCP 状态轮询或 `edit_file`）不计入文本相似度窗口；输出持续变化的命令（如长时训练日志监控或反复 `edit -> pytest` 调试）无固定次数硬上限。
+- **完成态确认与滑动步数窗口**：`PostToolUse` 尚未完成的并发读取（`completed == 0`）及报错失败的读取不会触发拒绝；间隔超过 `read_window_steps`（默认 `40` 步）后重新读取同一配置文件正常放行。
+- **精确内容指纹**：`<= 4 MiB` 的整文件读取计算完整 SHA-1，按行或 `ByteOffset` 读取计算对应区间 SHA-1，即使外部工具做了同大小且保留 `mtime_ns` 的修改也能准确识别。
+- **按通道独立投递与脱敏**：Bark 与 Webhook 按 `(trip_id, channel)` 独立入队并由后台子进程异步投递（单通道重试不会导致另一通道重复推送）；CLI 回显自动隐藏 URL 凭据与路径参数，默认不外发本地文件名。
 
 ## 配置与常用命令
 
@@ -61,8 +65,8 @@ python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --selftest
 # 查看当前配置与状态
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --status
 
-# 修改阈值或切换观察模式（dry_run=true 时仅记录 stderr 不做拦截）
-python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set max_empty_continuations=5
+# 修改阈值或切换纯出口层观察模式（dry_run=true 时记录 stderr 并始终放行）
+python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set read_window_steps=40
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set dry_run=false
 
 # 可选：配置 Bark 或通用 Webhook 推送（终端回显自动脱敏；默认不外发文件路径）
@@ -73,7 +77,7 @@ python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --set webh
 python3 ~/.gemini/config/plugins/loop-guard-agy/scripts/loop_guard.py --reset all
 ```
 
-*(Windows 下可使用 `python` 或 `py -3`；通过环境变量 `AGY_LOOP_GUARD_BARK_URL` 和 `AGY_LOOP_GUARD_WEBHOOK` 注入的通知地址仅在内存生效，不会写入磁盘配置文件。)*
+*(Windows 下可使用 `python` 或 `py -3`；环境变量 `AGY_LOOP_GUARD_BARK_URL` 与 `AGY_LOOP_GUARD_WEBHOOK` 仅在内存覆盖通知地址而不落盘，`AGY_LOOP_GUARD_DATA_DIR` 可指定自定义状态目录。)*
 
 ## 运行测试
 

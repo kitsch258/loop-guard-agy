@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "(python3 ./scripts/loop_guard.py --probe && python3 ./scripts/loop_guard.py --hook-event PreToolUse) || (python ./scripts/loop_guard.py --probe && python ./scripts/loop_guard.py --hook-event PreToolUse) || (py -3 ./scripts/loop_guard.py --probe && py -3 ./scripts/loop_guard.py --hook-event PreToolUse) || cat ./scripts/fallback_allow.json || type scripts\\fallback_allow.json",
+            "command": "python3 ./scripts/loop_guard.py --hook-event PreToolUse || python ./scripts/loop_guard.py --hook-event PreToolUse || py -3 ./scripts/loop_guard.py --hook-event PreToolUse || cat ./scripts/fallback_allow.json || type scripts\\fallback_allow.json",
             "timeout": 10
           }
         ]
@@ -15,11 +15,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "read_file|view_file|view_file_outline|view_code_item|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|create_file|delete_file",
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|create_file|delete_file|run_command|run_terminal_cmd|bash|execute_command|manage_task",
         "hooks": [
           {
             "type": "command",
-            "command": "(python3 ./scripts/loop_guard.py --probe && python3 ./scripts/loop_guard.py --hook-event PostToolUse) || (python ./scripts/loop_guard.py --probe && python ./scripts/loop_guard.py --hook-event PostToolUse) || (py -3 ./scripts/loop_guard.py --probe && py -3 ./scripts/loop_guard.py --hook-event PostToolUse) || cat ./scripts/fallback_empty.json || type scripts\\fallback_empty.json",
+            "command": "python3 ./scripts/loop_guard.py --hook-event PostToolUse || python ./scripts/loop_guard.py --hook-event PostToolUse || py -3 ./scripts/loop_guard.py --hook-event PostToolUse || cat ./scripts/fallback_empty.json || type scripts\\fallback_empty.json",
             "timeout": 10
           }
         ]
@@ -28,14 +28,14 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "(python3 ./scripts/loop_guard.py --probe && python3 ./scripts/loop_guard.py --hook-event PreInvocation) || (python ./scripts/loop_guard.py --probe && python ./scripts/loop_guard.py --hook-event PreInvocation) || (py -3 ./scripts/loop_guard.py --probe && py -3 ./scripts/loop_guard.py --hook-event PreInvocation) || cat ./scripts/fallback_empty.json || type scripts\\fallback_empty.json",
+        "command": "python3 ./scripts/loop_guard.py --hook-event PreInvocation || python ./scripts/loop_guard.py --hook-event PreInvocation || py -3 ./scripts/loop_guard.py --hook-event PreInvocation || cat ./scripts/fallback_empty.json || type scripts\\fallback_empty.json",
         "timeout": 10
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
-        "command": "(python3 ./scripts/loop_guard.py --probe && python3 ./scripts/loop_guard.py --hook-event PostInvocation) || (python ./scripts/loop_guard.py --probe && python ./scripts/loop_guard.py --hook-event PostInvocation) || (py -3 ./scripts/loop_guard.py --probe && py -3 ./scripts/loop_guard.py --hook-event PostInvocation) || cat ./scripts/fallback_empty.json || type scripts\\fallback_empty.json",
+        "command": "python3 ./scripts/loop_guard.py --hook-event PostInvocation || python ./scripts/loop_guard.py --hook-event PostInvocation || py -3 ./scripts/loop_guard.py --hook-event PostInvocation || cat ./scripts/fallback_empty.json || type scripts\\fallback_empty.json",
         "timeout": 10
       }
     ]
